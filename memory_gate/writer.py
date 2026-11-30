@@ -112,6 +112,8 @@ def _folder_mode(dir_fd: int) -> int:
     without the execute bits: what the writer creates is as private as the place it is created in (a fixed 0644
     made a note readable by every local user inside a vault that was not)."""
     return stat.S_IMODE(os.fstat(dir_fd).st_mode) & 0o777
+
+
 ATTEMPTS = 3  # re-reads when a note without base_hash changes while it is being written
 
 # Lost claims: another writer took the item, or the approver changed it, between the queue read and the claim.
@@ -719,8 +721,10 @@ class Vault:
         the folders created, deepest last, for cleanup."""
         created: list[tuple[int, str]] = []
         for name in loc.missing:
+            mode, made = _folder_mode(loc.dir_fd), False
             try:
-                os.mkdir(name, _folder_mode(loc.dir_fd), dir_fd=loc.dir_fd)
+                os.mkdir(name, mode, dir_fd=loc.dir_fd)
+                made = True
                 created.append((os.dup(loc.dir_fd), name))
             except FileExistsError:
                 # Created meanwhile by someone else: fine when it is spelled like this, checked like any folder
@@ -733,6 +737,14 @@ class Vault:
             if not stat.S_ISDIR(st.st_mode):
                 raise Refused("not_a_folder")
             child = _open_folder(name, loc.dir_fd, st)
+            if made:
+                # Exactly the bits of the folder it is in: mkdir alone narrows them by the umask of this process,
+                # and a folder more private than its vault is closed to the sync or to a person who reads there.
+                try:
+                    os.fchmod(child, mode)
+                except BaseException:
+                    os.close(child)
+                    raise
             os.close(loc.dir_fd)
             loc.dir_fd = child
         loc.missing = []

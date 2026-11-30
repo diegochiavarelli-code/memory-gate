@@ -335,6 +335,7 @@ def test_apply_appends_to_an_existing_note_and_keeps_its_mode(vault):
 
 
 def test_apply_creates_a_new_note_and_its_folders(vault):
+    vault.chmod(0o755)  # what is created takes the permissions of the place, whatever the umask of this run
     v = Vault(vault)
     try:
         v.apply(item(target="Ideas/2026/new.md"), WHEN)
@@ -343,6 +344,28 @@ def test_apply_creates_a_new_note_and_its_folders(vault):
     path = vault / "Ideas/2026/new.md"
     assert path.read_text(encoding="utf-8") == render_block(7, "A new line.", "alice", WHEN)
     assert (path.stat().st_mode & 0o777) == 0o644
+    assert [(p.stat().st_mode & 0o777) for p in (vault / "Ideas", vault / "Ideas/2026")] == [0o755, 0o755]
+
+
+@pytest.mark.parametrize("mask", [0o077, 0o022, 0o000])
+def test_what_the_writer_creates_does_not_depend_on_the_umask(vault, mask):
+    """A writer started with umask 077 in a vault of mode 755 must not leave a folder that only it can enter, and
+    one started with umask 000 in a vault of mode 700 must not open anything."""
+    for root_mode, folder, note in ((0o755, 0o755, 0o644), (0o700, 0o700, 0o600)):
+        vault.chmod(root_mode)
+        target = f"New{root_mode:o}/sub/n.md"
+        old = os.umask(mask)
+        try:
+            v = Vault(vault)
+            try:
+                v.apply(item(target=target), WHEN)
+            finally:
+                v.close()
+        finally:
+            os.umask(old)
+        made = vault / target
+        assert (made.stat().st_mode & 0o777) == note
+        assert [(p.stat().st_mode & 0o777) for p in (made.parent.parent, made.parent)] == [folder, folder]
 
 
 @pytest.mark.parametrize(
