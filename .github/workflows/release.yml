@@ -1,0 +1,167 @@
+name: release
+
+# Runs only when a version tag is pushed (for example v0.1.0). It builds the sdist and the wheel once, checks that
+# the tag is the version of the package, runs the test suite, and only then publishes: the two files to PyPI with
+# trusted publishing (OIDC: no token is stored anywhere) and the two image targets to the GitHub container
+# registry.
+#
+# One-time setup outside this file: on PyPI, a trusted publisher for the project memory-gate naming this
+# repository, the workflow release.yml and the environment pypi; in the repository settings, an environment named
+# pypi (add required reviewers there to make every release wait for a person).
+on:
+  push:
+    tags:
+      - "v*"
+
+# Nothing by default: each job asks for exactly what it needs.
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # setup-uv publishes full version tags only (no moving v10): pinned to the commit of v10.4.0, as in ci.yml.
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          python-version: "3.12"
+      - name: The tag is the version of the package
+        env:
+          TAG: ${{ github.ref_name }}  # through the environment: a tag name is never pasted into a script
+        run: |
+          version="$(uv run --no-project python -c '
+          import tomllib
+          print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "$TAG" != "v$version" ]; then
+            echo "the tag is not v<version of pyproject.toml> (which is v$version)" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - run: uv build
+      - name: The files are the two expected ones, and the wheel works outside the checkout
+        run: |
+          set -eu
+          ls -l dist
+          test "$(find dist -type f -name 'memory_gate-*' | wc -l)" -eq 2
+          wheel="$PWD/dist/memory_gate-$VERSION-py3-none-any.whl"
+          test -f "$wheel" && test -f "dist/memory_gate-$VERSION.tar.gz"
+          # The schema files must be inside the wheel: `memory-gate-admin schema apply` reads them from there.
+          uv run --no-project python -c '
+          import sys, zipfile
+          names = zipfile.ZipFile(sys.argv[1]).namelist()
+          missing = [f for f in sys.argv[2:] if "memory_gate/" + f not in names]
+          sys.exit(f"not in the wheel: {missing}" if missing or len(sys.argv) < 5 else 0)' \
+            "$wheel" schema/[0-9][0-9][0-9]_*.sql
+          cd "$RUNNER_TEMP"
+          uv venv --quiet wheel-check
+          uv pip install --quiet --python wheel-check/bin/python "$wheel"
+          wheel-check/bin/memory-gate-admin --help > /dev/null
+          wheel-check/bin/python -c "from memory_gate import admin; assert len(admin.schema_files()) >= 3"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          # The two files by pattern: uv also leaves a .gitignore in dist/, and PyPI must get nothing else.
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # The test job of ci.yml, repeated here: a workflow cannot wait for a job of another workflow, and a release
+  # must not go out on a commit whose tests did not run.
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16", "17"]  # 16 is the declared minimum
+    services:
+      # Throwaway server for tests/db, destroyed with the job. Its password is not a secret: the port is reachable
+      # only from this runner. (The env context is not available in services, hence the literal.)
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: mg_ci_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      MG_TEST_ADMIN_DSN: postgresql://postgres:mg_ci_only@localhost:5432/postgres
+      MG_TEST_REQUIRE_DB: "1"
+      MG_TEST_REQUIRE_DOCKER: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run pytest -q
+      - run: uv run python scripts/check_personal_data.py
+      - run: uv run python scripts/sync_guard_shared.py --check
+      - run: >-
+          shellcheck -s sh kit/backup/mg_backup.sh kit/backup/mg_restore_test.sh demo/setup.sh
+          demo/init/init.sh demo/init/vault-init.sh
+
+  pypi:
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/memory-gate/
+    permissions:
+      id-token: write  # the OIDC token PyPI exchanges for a short-lived upload token; nothing else
+    steps:
+      # No checkout and no build here: this job only uploads the files the build job made and checked.
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  images:
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build, try and push the server and tools images
+        env:
+          TAG: ${{ github.ref_name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          version="${TAG#v}"
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/$owner/memory-gate"
+          for target in server tools; do
+            if [ "$target" = server ]; then name="$image:$version"; else name="$image:$version-$target"; fi
+            docker build --target "$target" --tag "$name" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=$version" \
+              --label "org.opencontainers.image.licenses=Apache-2.0" .
+            # The image holds every command and the schema files, and does not run as root.
+            docker run --rm "$name" memory-gate-admin --help > /dev/null
+            docker run --rm "$name" python -c "from memory_gate import admin; assert len(admin.schema_files()) >= 3"
+            test "$(docker run --rm "$name" id -u)" = 10001
+          done
+          docker run --rm "$image:$version-tools" git --version > /dev/null
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$image:$version"
+          docker push "$image:$version-tools"
