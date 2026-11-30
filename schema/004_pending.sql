@@ -36,6 +36,7 @@ $$;
 -- counted, so that a job can ignore what was filed a moment ago (NULL, 0 or a negative number: all of them). A
 -- proposal is pending from the moment it is made until a person decides, and nothing ever returns to pending, so
 -- its age in the queue is its age. Counts and timestamps only, by construction: the query names no other column.
+-- Rows come in the byte order of the role names (COLLATE "C"): the same order on every server, whatever its locale.
 CREATE OR REPLACE FUNCTION mg.pending_summary(p_older_than_minutes integer DEFAULT 0)
 RETURNS TABLE (consumer text, pending bigint, oldest timestamptz)
 LANGUAGE sql STABLE SECURITY DEFINER
@@ -48,7 +49,7 @@ AS $$
      AND (coalesce(p_older_than_minutes, 0) <= 0
           OR p.created_at <= now() - make_interval(mins => p_older_than_minutes))
    GROUP BY p.consumer
-   ORDER BY p.consumer
+   ORDER BY p.consumer COLLATE "C"
 $$;
 
 COMMENT ON FUNCTION mg.pending_summary(integer) IS
