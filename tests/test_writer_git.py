@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -182,6 +183,7 @@ def test_a_commit_never_starts_git_maintenance(repo, tmp_path):
                    capture_output=True, check=True)
     git(repo, "config", "gc.auto", "100")
     git(repo, "config", "gc.autoDetach", "false")
+    git(repo, "config", "maintenance.autoDetach", "false")  # the name newer versions of git read
     packs = repo / ".git/objects/pack"
     v = Vault(repo, git=Git(repo))
     try:
@@ -192,5 +194,33 @@ def test_a_commit_never_starts_git_maintenance(repo, tmp_path):
     assert list(packs.glob("*.pack")) == []
     assert git(repo, "status", "--porcelain") == ""
     # The same repository does pack when a commit is made without the writer's settings: the check above means it.
+    # How and when git packs after a commit differs between versions (in the foreground, or detached whatever the
+    # settings say): wait a little, and where this git does not pack at all say that the check proved nothing.
     git(repo, "commit", "-q", "--allow-empty", "-m", "by hand")
-    assert list(packs.glob("*.pack")) != []
+    deadline = time.monotonic() + 20
+    while not list(packs.glob("*.pack")) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    if not list(packs.glob("*.pack")):
+        pytest.skip("this version of git does not pack after a commit in this setup: nothing to compare with")
+
+
+def test_every_git_call_of_the_writer_switches_automatic_maintenance_off(repo, monkeypatch):
+    """Whatever the version of git does after a commit, the writer asks for none of it: on every command line."""
+    seen = []
+    real = subprocess.run
+
+    def record(cmd, *args, **kwargs):
+        seen.append(list(cmd))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(writer.subprocess, "run", record)
+    v = Vault(repo, git=Git(repo))
+    try:
+        v.apply(item(pid=3, body="Line 3."), WHEN)
+    finally:
+        v.close()
+    calls = [cmd for cmd in seen if cmd and cmd[0] == "git"]
+    assert any("commit" in cmd for cmd in calls)
+    for cmd in calls:
+        settings = [cmd[i + 1] for i, word in enumerate(cmd[:-1]) if word == "-c"]
+        assert "gc.auto=0" in settings and "maintenance.auto=false" in settings, cmd[:12]
