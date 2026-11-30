@@ -1,7 +1,8 @@
 # Reviewing and writing
 
 A proposal goes through two tools, each with its own LOGIN role. A person approves or rejects it with
-`memory-gate-review`. One writer, `memory-gate-writer`, applies the approved ones to the vault folder.
+`memory-gate-review`. One writer, `memory-gate-writer`, applies the approved ones to the vault folder. A third,
+small one, `memory-gate-pending`, lets a scheduled job see that a proposal waits for the person.
 
 ## The review tool
 
@@ -61,6 +62,55 @@ consumer and is shown as such (`(stated by the consumer) ...`): it proves nothin
 | 0 | done |
 | 1 | refused by the database: stale revision, transition not allowed, proposal not found or not in a queue |
 | 2 | configuration refused: `MG_APPROVER_DSN` missing, a superuser, a role outside `mg_approver`, no connection, `--vault` not a folder |
+
+## Knowing that something waits
+
+Nothing announces a new proposal, and Memory Gate sends no message of its own. `memory-gate-pending` makes the
+approval queue observable by a scheduled job instead: it prints one line and exits with a code that says whether
+there is something to tell. How the news reaches the approver (mail, a chat room, a desktop notification) is left
+to your own tools; the role, the schedule and three recipes are in
+[operations.md](operations.md#being-told-that-a-proposal-waits).
+
+| Variable | Meaning |
+|---|---|
+| `MG_PENDING_DSN` | Postgres DSN of a LOGIN role that is a member of `mg_notifier` only. The login role of an approver works too. A superuser is refused |
+| `MG_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING` (default), `ERROR` or `CRITICAL` |
+
+```sh
+memory-gate-pending [--json | --quiet] [--older-than MINUTES]
+```
+
+    3 proposals wait for review (oldest since 2026-03-02 09:15 UTC; alice 2, bob 1)
+    no proposal waits for review
+
+| Option | Meaning |
+|---|---|
+| `--json` | one JSON object instead of the line: `total`, `oldest`, `older_than_minutes` and `consumers`, a list of `consumer`, `pending`, `oldest`. Times are UTC, `2026-03-02T09:15:42Z`; `oldest` is `null` when nothing waits |
+| `--quiet` | print nothing on standard output: the exit code is the answer. Errors still go to standard error |
+| `--older-than MINUTES` | count only proposals that have been pending for at least that long, so that a job can leave alone what was filed a moment ago. The line then says so: `(for 30 minutes or more; ...)` |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | nothing waits |
+| 10 | something waits |
+| 1 | database or permission error: no connection, the role may not call `mg.pending_summary()`, or `schema/004_pending.sql` was not applied |
+| 2 | configuration or usage error: `MG_PENDING_DSN` missing or not a connection string, a superuser, an unknown option, `--older-than` not a number from 0 up |
+
+So `memory-gate-pending || <your notifier>` in a crontab runs the notifier when something waits, and also when
+the check itself is broken; a script that needs to tell the two apart looks for 10.
+
+What the job can learn is of the kind the line shows, and no more. A member of `mg_notifier` may call one
+function, `mg.pending_summary()`, which returns for each consumer with pending proposals its role name, how many
+wait and the time of the oldest (asked with different ages, also roughly when each was made). It cannot read a
+proposal's text, target path, source or id, nor notes, decisions or writes, so none of these can end up in a mail
+or a chat room through this job. Consumer names are database role
+names: in the line they are neutralised like everything the review tool shows, and in the JSON object every
+control and non-ASCII character is a `\u` escape. The line lists the eight consumers with the most proposals and
+sums up the rest, and cuts a name that is longer than 64 characters once neutralised; the JSON object lists all,
+whole. The session is read-only.
+
+The tool keeps no state: it says the same thing on every run until the queue is empty. It does not look at
+approved proposals that failed to be written; `memory-gate-review unwritten` shows those.
 
 ## The writer
 
@@ -204,5 +254,6 @@ run the sync. See [operations.md](operations.md#an-approved-text-should-not-have
 W1 to W10 and D8 in the [threat model](threat-model.md#known-limitations): proposals without `base_hash` are
 appended without a check, writes are append-only, a small race with editors remains, one writer per vault and
 machine, uncommitted notes wait for a person, a crash can leave a hidden temporary file, the vault root itself is
-trusted, the review tool is a terminal tool without notifications, the look-alike table covers the marker's own
-characters, the review tool escapes by rule and by list, and a slow writer can lose its claim.
+trusted, the review tool is a terminal tool and nothing sends a notification (`memory-gate-pending` only makes the
+queue observable), the look-alike table covers the marker's own characters, the review tool escapes by rule and by
+list, and a slow writer can lose its claim.

@@ -10,6 +10,7 @@
 sync = "vault_sync"
 approver = "vault_approver"
 writer = "vault_writer"
+# notifier = "vault_notifier"   # only if memory-gate-pending has a login role of its own (member of mg_notifier)
 
 [consumers.alice]
 role = "alice"

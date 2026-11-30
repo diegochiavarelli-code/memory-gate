@@ -13,6 +13,7 @@ the [threat model](threat-model.md).
 | `memory-gate` | the MCP server: five tools over HTTP | one LOGIN role per consumer | [server.md](server.md) |
 | `memory-gate-review` | the terminal tool of the person who approves | a LOGIN role in `mg_approver` | [review-and-writer.md](review-and-writer.md) |
 | `memory-gate-writer` | appends approved proposals to the vault | a LOGIN role in `mg_writer` | [review-and-writer.md](review-and-writer.md) |
+| `memory-gate-pending` | tells a scheduled job whether proposals wait: one line and an exit code | a LOGIN role in `mg_notifier`, or the approver's | [review-and-writer.md](review-and-writer.md#knowing-that-something-waits) |
 | `memory-gate-verify` | read-only check that a live database still enforces the wall | the owner, plus each consumer for probes | [verify.md](verify.md) |
 | Governance kit | policy templates, guard hooks for coding agents, a vault linter, backup with a restore test | independent of the package | [`kit/README.md`](../kit/README.md) |
 
@@ -26,6 +27,7 @@ flowchart LR
     a2["Assistant B: public"]
     person["Person: memory-gate-review"]
     writer["memory-gate-writer"]
+    pending["memory-gate-pending"]
     verify["memory-gate-verify"]
 
     vault -->|"read"| sync
@@ -37,6 +39,7 @@ flowchart LR
     a2 -.->|"propose"| server
     server -.->|"insert proposal"| db
     db -.->|"approval queue"| person
+    db -.->|"how many wait, since when"| pending
     person -.->|"approve or reject"| db
     db -.->|"write queue"| writer
     writer -.->|"append block, commit"| vault
@@ -44,7 +47,8 @@ flowchart LR
 ```
 
 Solid arrows are the read path, dotted arrows the write path. The two meet only in the vault folder: a written
-block becomes readable after the next sync.
+block becomes readable after the next sync. `memory-gate-pending` is what a scheduled job runs to learn that the
+approval queue is not empty; telling the person is done by the operator's own tools, outside Memory Gate.
 
 ## Data model
 
@@ -183,11 +187,12 @@ The privilege table is in [`schema/README.md`](../schema/README.md#roles). In sh
 | consumer (`mg_reader`, scopes, optionally `mg_proposer`) | notes of its scopes; its own proposals without text or failure reason | inserts proposals |
 | sync (`mg_sync`) | scopes, and the key columns of notes, never their text | notes |
 | approver (`mg_approver`) | pending proposals; approved ones not yet written | decisions, requeue, release |
+| notifier (`mg_notifier`) | per consumer, how many proposals wait and since when; no text, path, source or id | nothing |
 | writer (`mg_writer`) | the write queue and its own claims | claim, written, failed; the vault folder |
 | owner | everything | scopes, policy rules, settings, grants; it cannot rewrite proposals or history (triggers refuse) |
 
 No role combines reading notes, deciding and writing. The verifier fails when a consumer holds `mg_sync`,
-`mg_approver` or `mg_writer`.
+`mg_approver`, `mg_writer` or `mg_notifier`.
 
 ## Design decisions and trade-offs
 
@@ -199,6 +204,7 @@ No role combines reading notes, deciding and writing. The verifier fails when a 
 | Full-text search in Postgres, no embeddings | nothing leaves the database; no model or key to run | no semantic search; a sequential scan of readable notes (D4) |
 | Static bearer tokens, one per consumer | small, testable, no authorization server to run | no OAuth, no expiry; clients that only speak OAuth cannot connect ([connecting-clients.md](connecting-clients.md)) |
 | Approval in a terminal tool | the smallest surface on which to make hostile text visible | no web interface, no notifications (W8) |
+| The approval queue is observable, not announced | `memory-gate-pending` gives a scheduled job counts and an exit code through a role that can read nothing else; the channel (mail, chat, desktop) is the operator's own tool, so no network code and no channel secret live here | one more thing to schedule; the job repeats itself until the queue is empty |
 | Every decision carries the revision the person saw | an approval cannot land on a state the person did not look at | the revision has to be typed |
 | One git commit per write | each write can be found and reverted alone | notes with uncommitted changes wait for a person (W5) |
 | A separate verifier with its own copy of the privilege matrix | drift is caught by something that does not trust the schema files | a change to the grants has to be made in two places |

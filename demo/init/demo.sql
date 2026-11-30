@@ -1,4 +1,4 @@
--- Run by init.sh after schema/001-003. Registers the `finance` scope and creates the five LOGIN roles of the
+-- Run by init.sh after schema/001-004. Registers the `finance` scope and creates the five LOGIN roles of the
 -- demo. Passwords come from the environment through \getenv and are never echoed.
 \set QUIET on
 \getenv sync_password MG_DEMO_SYNC_PASSWORD

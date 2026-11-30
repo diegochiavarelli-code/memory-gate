@@ -7,6 +7,7 @@
 #   docker compose -f demo/docker-compose.yml --env-file demo/.env --profile tools down -v --rmi local
 #
 # The review tool and the writer are one-shot tools in the `tools` profile, for example:
+#   docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm pending       # does anything wait?
 #   docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm review list
 #   docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm review approve 1 --revision 1
 #   docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm writer
@@ -47,7 +48,7 @@ services:
       timeout: 3s
       retries: 30
 
-  # Applies schema/001-003, registers the scopes and creates the LOGIN roles. Runs once per `up` and exits.
+  # Applies schema/001-004, registers the scopes and creates the LOGIN roles. Runs once per `up` and exits.
   init:
     image: postgres:17-alpine
     entrypoint: ["/bin/sh", "/init/init.sh"]
@@ -129,6 +130,23 @@ services:
       disable: true
     volumes:
       - vault:/vault:ro
+    depends_on:
+      init:
+        condition: service_completed_successfully
+
+  # Whether something waits for the approver: memory-gate-pending prints one line and exits 0 (nothing waits) or
+  # 10 (something waits). No new role and no new password in the demo: it logs in as demo_approver, which may
+  # call mg.pending_summary. A real deployment gives the scheduled job a role of its own in mg_notifier, which
+  # can do nothing else (docs/operations.md).
+  pending:
+    <<: *image
+    profiles: ["tools"]
+    entrypoint: ["memory-gate-pending"]
+    command: []
+    environment:
+      MG_PENDING_DSN: postgresql://demo_approver:${MG_DEMO_APPROVER_PASSWORD:?run demo/setup.sh first}@db:5432/memorygate
+    healthcheck:
+      disable: true
     depends_on:
       init:
         condition: service_completed_successfully

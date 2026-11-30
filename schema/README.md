@@ -9,7 +9,7 @@ Apply as the role that will own all objects (a dedicated owner with `CREATEROLE`
 this folder:
 
 ```sh
-psql "$OWNER_DSN" -v ON_ERROR_STOP=1 -f 001_core.sql -f 002_proposals.sql -f 003_outcomes.sql
+psql "$OWNER_DSN" -v ON_ERROR_STOP=1 -f 001_core.sql -f 002_proposals.sql -f 003_outcomes.sql -f 004_pending.sql
 ```
 
 Each file runs in one transaction and can be re-applied: settings and data are kept, privileges of the project
@@ -28,13 +28,24 @@ login role a name that starts with `mg_`: the verifier treats every `mg_*` role 
 | `mg_reader` | `SELECT` on `mg.readable_notes`, `mg.search()`, `mg.can_read()`, `mg.search_config()` | read `mg.notes`, proposals, queues |
 | `mg_sync` | `INSERT`/`UPDATE`/`DELETE` on `mg.notes`, `mg.upsert_note()`, `mg.search_config()`, read `mg.scopes` and the key columns of `mg.notes` (`path`, `scope`, `content_hash`, `modified_at`, `synced_at`) | read note text, proposals or queues; decide |
 | `mg_proposer` | `mg.propose()`, `mg.my_proposals()` (own proposals only) | read notes, other proposals, queues |
-| `mg_approver` | `mg.approval_queue`, `mg.approved_unwritten`, `mg.decide()`, `mg.requeue()`, `mg.release_stale()` | claim or mark writes, see `mg.write_queue` |
+| `mg_approver` | `mg.approval_queue`, `mg.approved_unwritten`, `mg.decide()`, `mg.requeue()`, `mg.release_stale()`, `mg.pending_summary()` | claim or mark writes, see `mg.write_queue` |
 | `mg_writer` | `mg.write_queue`, `mg.my_claims`, `mg.claim()`, `mg.mark_written()`, `mg.mark_failed()` | decide, requeue, see the approval queue |
+| `mg_notifier` | `mg.pending_summary()`: per consumer with pending proposals, how many and the time of the oldest | read a proposal's text, target path, source or id; read notes or queues; decide or write |
 | owner | `mg.scope_add()`, `mg.policy_rules`, `mg.settings` | change proposals or history (triggers refuse, owner included) |
 
 Every group also has `USAGE` on schema `mg`, and nothing else: `memory-gate-verify` (see
 [`docs/verify.md`](../docs/verify.md)) checks a live database against exactly this table, and fails on any extra or
 missing privilege.
+
+## Pending summary
+
+`mg.pending_summary(p_older_than_minutes integer DEFAULT 0)` returns one row per consumer that has pending
+proposals: `consumer text, pending bigint, oldest timestamptz` (the oldest `created_at` among those counted).
+With a number of minutes, only proposals created at least that long ago are counted. It is what
+`memory-gate-pending` calls, for a job that tells the approver that something waits
+([`docs/review-and-writer.md`](../docs/review-and-writer.md#knowing-that-something-waits)). `SECURITY DEFINER`,
+executable by `mg_notifier` and `mg_approver` only. `004_pending.sql` is applied last and takes away everything
+else `mg_notifier` may have been given in `mg`.
 
 ## Write cycle
 

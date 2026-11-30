@@ -3,9 +3,9 @@
 Usage: python3 demo/loop.py     (after demo/setup.sh and docker compose up; standard library only)
 
 It calls the server as alice and bob (MCP over HTTP, like try.py) and runs the one-shot tools of the `tools`
-profile with `docker compose run --rm`: review (as demo_approver), writer (as demo_writer) and sync. Then it does
-the same with a proposal that goes stale: bob proposes with the content_hash of a note, the note changes before his
-proposal is written, the approval still succeeds, and the writer refuses it (stale_base).
+profile with `docker compose run --rm`: pending and review (as demo_approver), writer (as demo_writer) and sync.
+Then it does the same with a proposal that goes stale: bob proposes with the content_hash of a note, the note
+changes before his proposal is written, the approval still succeeds, and the writer refuses it (stale_base).
 
 Secrets stay in demo/.env: nothing here prints a token, a password or a DSN. Every run uses new idempotency keys,
 so it can be repeated; each run adds new blocks to the demo vault copy (the `vault` volume, not demo/vault).
@@ -101,7 +101,10 @@ def main() -> None:
     pid = p["id"]
     print(f"   proposal {pid}: decision={p['decision']} execution={p['execution']} revision={p['revision']}")
 
-    print("\n2. the approver lists the pending proposals")
+    print("\n2. a scheduled job can tell that something waits (exit 10); the approver lists the pending proposals")
+    code, lines = tool("pending")
+    print(f"   $ pending   (exit {code})")
+    show(lines)
     code, lines = tool("review", "list")
     print(f"   $ review list   (exit {code})")
     show(lines)

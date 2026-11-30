@@ -28,14 +28,15 @@ memory-gate-verify [--strict]
 ## The expected file
 
 TOML. One table per consumer under `consumers`, named like its `MG_CONSUMER_<NAME>_*` variables in lower case;
-the login roles of the other tools under `roles` (a name or a list of names; each key is optional). Unknown keys are
-errors, and a login role may appear only once in the file.
+the login roles of the other tools under `roles`: `sync`, `approver`, `writer` and `notifier` (a name or a list of
+names; each key is optional). Unknown keys are errors, and a login role may appear only once in the file.
 
 ```toml
 [roles]
 sync = "demo_sync"
 approver = "demo_approver"
 writer = ["writer_a", "writer_b"]
+notifier = "vault_notifier"     # only when memory-gate-pending has a login role of its own
 
 [consumers.alice]
 role = "alice"                  # the consumer's own LOGIN role
@@ -48,7 +49,8 @@ scopes = ["public"]
 propose = true
 ```
 
-`demo/expected.toml` is the file of the demo; `kit/expected.example.toml` is a template.
+`demo/expected.toml` is the file of the demo; `kit/expected.example.toml` is a template. Neither names a notifier:
+a deployment without one is normal (the pending check then runs with the approver's login, or not at all).
 
 ## What is checked
 
@@ -57,7 +59,7 @@ propose = true
 | catalog | PUBLIC | any table, view, sequence, column, function of schema `mg`, or the schema itself, is granted to PUBLIC |
 | catalog | views | a view in `mg` lacks `security_barrier`, or one of the five read views is missing |
 | catalog | definer functions | a `SECURITY DEFINER` function in `mg` has no `search_path`, or one that names `public` or `"$user"`, or does not end with `pg_temp` |
-| catalog | group roles | an `mg_*` role can log in or is SUPERUSER, CREATEROLE, CREATEDB, REPLICATION or BYPASSRLS; a core group is missing |
+| catalog | group roles | an `mg_*` role can log in or is SUPERUSER, CREATEROLE, CREATEDB, REPLICATION or BYPASSRLS; one of the six core groups (`mg_reader`, `mg_sync`, `mg_proposer`, `mg_approver`, `mg_writer`, `mg_notifier`) is missing |
 | catalog | login roles | a configured role is missing, cannot log in, is SUPERUSER, or has BYPASSRLS, CREATEROLE, CREATEDB or REPLICATION (the line names the role and the attribute); or it may set `session_replication_role` (which switches ordinary triggers off) |
 | catalog | ownership | a configured role or an `mg_*` group owns an object in `mg`, or a configured role is a member of the owner |
 | catalog | triggers | one of the eleven triggers (immutable proposals, append-only history, outcome rules, derived note columns, the proposal guard) is missing, disabled, replica-only, has a `WHEN` condition, fires on other events or calls another function |
@@ -66,17 +68,21 @@ propose = true
 | privileges | nesting | an `mg_*` group is a member of another role (every member would inherit it) |
 | privileges | effective, configured roles | a login role of the file can do more in `mg` than the `mg_*` groups and scope roles the file gives it, however the privilege reached it: a grant to the role itself (on a table, a view, a sequence, a function, the schema, or one column), a role outside `mg_*`, a predefined role such as `pg_write_all_data` or `pg_read_all_data`, ownership, membership of the owner or of a superuser. One line per role, with the privileges and objects |
 | privileges | effective, other roles | any other role, LOGIN or not, holds a privilege in `mg` that does not come from an `mg_*` role it is a member of. The owner, superusers and the predefined `pg_*` roles are not reported. A role outside the expected file that is a member of the owner or of a superuser (an administrator) is a warning, and a failure with `--strict` |
-| memberships | consumers | a consumer's `mg_scope_*` memberships, direct or inherited through any role, differ from `scopes`; it is not in `mg_reader`; it is in `mg_proposer` without `propose = true` or the other way round; it is in `mg_sync`, `mg_approver`, `mg_writer` or another `mg_*` role |
-| memberships | tools | the sync, approver or writer role is not in its group. Other `mg_*` roles: warning (failure with `--strict`); when such a role carries privileges, the effective check above fails as well |
+| memberships | consumers | a consumer's `mg_scope_*` memberships, direct or inherited through any role, differ from `scopes`; it is not in `mg_reader`; it is in `mg_proposer` without `propose = true` or the other way round; it is in `mg_sync`, `mg_approver`, `mg_writer`, `mg_notifier` or another `mg_*` role |
+| memberships | tools | the sync, approver, writer or notifier role is not in its group. Other `mg_*` roles: warning (failure with `--strict`); when such a role carries privileges, the effective check above fails as well |
 | memberships | strangers | a login role that is not in the file (nor the owner, nor a superuser) holds an `mg_*` role: warning (failure with `--strict`). What it holds beyond those roles is a failure (effective, other roles) |
 | probes | identity | the DSN logs in as another role than the one in the file (the other probes are skipped) |
 | probes | scopes | the consumer sees any note of a scope it may not read in `mg.readable_notes` (counted per scope) |
 | probes | `mg.can_read` | it disagrees with the file for any registered scope |
 | probes | direct reads | a `SELECT` on `mg.notes`, `mg.proposals`, `mg.outcomes`, `mg.outcome_history`, the four queues, `mg.settings`, `mg.policy_rules` or `mg.scopes` is not refused with insufficient privilege |
-| probes | functions | the consumer may execute a function of the approver, the writer, the sync or the owner, or its `propose` right differs from the file |
+| probes | functions | the consumer may execute a function of the approver, the writer, the sync, the notifier or the owner, or its `propose` right differs from the file |
 
 The privilege matrix is encoded in `memory_gate/verify.py` (`EXPECTED_PRIVILEGES`); a change to the schema's grants
 must change it too, and `tests/db/security/test_verify.py` fails until it does.
+
+`mg_notifier` is in the matrix whether or not a login role uses it: it must exist and hold exactly `USAGE` on the
+schema and `EXECUTE` on `mg.pending_summary()`. A database that got the new code without
+`schema/004_pending.sql` fails here, with the missing grants named.
 
 ### Effective privileges
 
@@ -88,8 +94,9 @@ inherited memberships, PUBLIC, the predefined roles and ownership. Roles reachab
 membership that is not inherited) are added.
 
 - A role of the expected file is compared with the groups the file gives it: `mg_reader`, `mg_proposer` when
-  `propose = true` and its `mg_scope_*` roles for a consumer; `mg_sync`, `mg_approver` or `mg_writer` for a tool.
-  Whatever it holds beyond what those groups hold is a failure.
+  `propose = true` and its `mg_scope_*` roles for a consumer; `mg_sync`, `mg_approver`, `mg_writer` or
+  `mg_notifier` for a tool. Whatever it holds beyond what those groups hold is a failure: a notifier with
+  `SELECT` on `mg.approval_queue`, for example, could send the text of proposals wherever its job sends its line.
 - A role the file does not name is compared with the `mg_*` roles it is a member of. A login role that is in an
   `mg_*` role without being in the file is the warning "strangers"; a privilege that comes from anywhere else is a
   failure, for a role that cannot log in too (a login role could be made a member of it later).
@@ -115,7 +122,7 @@ functions), never note text, never note paths, never a DSN. The demo, abridged:
     PASS memberships bob: reads exactly the expected 1 scope(s): public
     PASS probes bob: sees 0 notes in each of the 1 scope(s) it may not read (which hold 3 note(s)); in its own scope(s): public 7
     PASS probes bob: direct reads of the 11 protected tables and queues are refused (insufficient privilege)
-    verify: 46 passed, 0 failed, 0 warning(s)
+    verify: 47 passed, 0 failed, 0 warning(s)
 
 ## What it does not prove
 

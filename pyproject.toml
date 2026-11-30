@@ -21,6 +21,7 @@ memory-gate-sync = "memory_gate.sync:cli"
 memory-gate-review = "memory_gate.review:cli"
 memory-gate-writer = "memory_gate.writer:cli"
 memory-gate-verify = "memory_gate.verify:cli"
+memory-gate-pending = "memory_gate.pending:cli"
 
 [dependency-groups]
 dev = [
