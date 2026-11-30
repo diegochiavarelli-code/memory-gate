@@ -259,3 +259,16 @@ def test_idempotency_holds_under_concurrency(db):
     assert {r[0] for r in results} == {"ok"}
     assert len({r[1] for r in results}) == 1
     assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 1
+
+
+def test_a_retry_at_the_cap_boundary_gets_its_proposal_not_the_cap(db):
+    """One slot is left; the same call arrives many times at once with one idempotency key (a client retrying).
+    One insert fills the cap; every other call must get that proposal's id, not "daily cap reached"."""
+    db.run("admin", "UPDATE mg.settings SET value = '3' WHERE key = 'daily_proposal_cap'")
+    for i in range(2):
+        db.one("proposer", "SELECT mg.propose(%s, %s)", (f"earlier {i}", "Projects/x.md"))
+    for attempt in range(5):
+        results = _concurrent_proposals(db, 12, key="retry-me")
+        assert {r[0] for r in results} == {"ok"}, (attempt, results)
+        assert len({r[1] for r in results}) == 1
+    assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 3

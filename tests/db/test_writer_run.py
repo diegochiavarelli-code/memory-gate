@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
@@ -190,7 +191,10 @@ def test_dry_run_changes_nothing(db, vault, tmp_path):
 
 
 def test_two_writers_race_on_the_same_item_only_one_writes(db, vault, monkeypatch):
-    """Writer A has read the queue; writer B claims and writes the item first. A's claim fails and is skipped."""
+    """Writer A has read the queue; writer B claims and writes the item first. A's claim fails and is skipped.
+
+    On one machine the vault's lock keeps two runs apart; B stands for a writer on another machine (same folder
+    over a network share), where that lock does not reach: the claim in the database is what decides."""
     pid = propose(db)
     approve(db, pid)
     original = writer._process
@@ -200,6 +204,7 @@ def test_two_writers_race_on_the_same_item_only_one_writes(db, vault, monkeypatc
         if not state["b_ran"]:
             state["b_ran"] = True
             monkeypatch.setattr(writer, "_process", original)
+            monkeypatch.setattr(writer.Vault, "locked", contextlib.nullcontext)  # another machine: no shared lock
             other = run_writer(db.dsn("writer2"), vault, git=False)
             assert other.written == 1
         return original(cur, vault_obj, item, result, now)
@@ -294,6 +299,54 @@ def test_claim_released_after_the_write_is_reported_and_recovered(db, vault, mon
     again = write(db, vault)
     assert (again.written, again.already_present) == (1, 1)
     assert (vault / "Projects/plan.md").read_text(encoding="utf-8").count(f"proposal={pid} -->") == 2  # open+close
+
+
+def test_a_write_whose_outcome_was_lost_is_found_after_other_writes_to_the_note(db, vault, monkeypatch):
+    """The claim is released after the write, another proposal is written to the same note, then the first comes
+    back: its block is no longer at the end of the note, and must still be found there, not appended again."""
+    first = propose(db, body="First line.")
+    approve(db, first)
+    db.run("admin", "UPDATE mg.settings SET value = '0' WHERE key = 'claim_timeout_minutes'")
+    real_apply = writer.Vault.apply
+
+    def apply_then_release(self, item, now, still_claimed=lambda: True):
+        applied = real_apply(self, item, now, still_claimed)
+        rev = db.one("approver", "SELECT revision FROM mg.approved_unwritten WHERE proposal_id = %s", (first,))
+        db.one("approver", "SELECT mg.release_stale(%s, %s)", (first, rev))
+        return applied
+
+    monkeypatch.setattr(writer.Vault, "apply", apply_then_release)
+    assert write(db, vault).errors == 1
+    monkeypatch.undo()
+    second = propose(db, body="Second line.")
+    approve(db, second)
+    assert write(db, vault).written_ids == [second]
+    rev = db.one("approver", "SELECT revision FROM mg.approved_unwritten WHERE proposal_id = %s", (first,))
+    db.one("approver", "SELECT mg.requeue(%s, %s)", (first, rev))
+    again = write(db, vault)
+    assert (again.written, again.already_present, again.written_ids) == (1, 1, [first])
+    text = (vault / "Projects/plan.md").read_text(encoding="utf-8")
+    assert text.count(f"<!-- memory-gate:proposal={first} -->") == 1 and text.count("First line.") == 1
+    assert text.index("First line.") < text.index("Second line.")
+    assert outcome(db, first)[:2] == ("approved", "written")
+
+
+def test_a_second_run_does_nothing_while_one_holds_the_vault(db, vault):
+    """A writer with the same role would see the first run's open claims in mg.my_claims and resume them."""
+    pid = propose(db)
+    rev = approve(db, pid)
+    db.one("writer", "SELECT mg.claim(%s, %s)", (pid, rev))  # what a run at work looks like to a second one
+    holder = writer.Vault(vault)
+    try:
+        with holder.locked():
+            result = write(db, vault)
+            assert result.busy and (result.resumed, result.written, result.errors, result.exit_code) == (0, 0, 0, 0)
+            assert "another writer run" in result.summary()
+            assert write(db, vault, dry_run=True).would  # a plan can still be made
+    finally:
+        holder.close()
+    assert outcome(db, pid)[1] == "writing" and "proposal=" not in (vault / "Projects/plan.md").read_text()
+    assert write(db, vault).written_ids == [pid]
 
 
 # --------------------------------------------------------------------------------------------------- git

@@ -166,3 +166,31 @@ def test_resume_commits_a_block_written_before_a_crash(repo):
         v.close()
     assert again.already and again.ref == applied.ref
     assert (repo / "Projects/plan.md").read_text(encoding="utf-8").count("<!-- memory-gate:proposal=3 -->") == 1
+
+
+def test_a_commit_never_starts_git_maintenance(repo, tmp_path):
+    """With many loose objects git starts `gc --auto` after a commit, one per commit and side by side. The repository
+    here has thousands of them and is set to pack in the foreground as soon as a commit asks: the writer's commits
+    must not ask."""
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    names = []
+    for i in range(3000):
+        (blobs / f"{i}.txt").write_text(f"loose object {i}\n", encoding="utf-8")
+        names.append(str(blobs / f"{i}.txt"))
+    subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin-paths"], input="\n".join(names).encode(),
+                   capture_output=True, check=True)
+    git(repo, "config", "gc.auto", "100")
+    git(repo, "config", "gc.autoDetach", "false")
+    packs = repo / ".git/objects/pack"
+    v = Vault(repo, git=Git(repo))
+    try:
+        for pid in (3, 4, 5):
+            v.apply(item(pid=pid, body=f"Line {pid}."), WHEN)
+    finally:
+        v.close()
+    assert list(packs.glob("*.pack")) == []
+    assert git(repo, "status", "--porcelain") == ""
+    # The same repository does pack when a commit is made without the writer's settings: the check above means it.
+    git(repo, "commit", "-q", "--allow-empty", "-m", "by hand")
+    assert list(packs.glob("*.pack")) != []

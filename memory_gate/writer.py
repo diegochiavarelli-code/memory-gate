@@ -39,6 +39,7 @@ Checks, each one a failure with a reason code (the reason is visible to the appr
     stale_base                the note's sha256 differs from base_hash, or the note changed while being written
     base_hash_required        --require-base-hash and the proposal has no base_hash for an existing note
     too_large, not_text       the existing note is over MAX_NOTE_BYTES or not UTF-8
+    block_altered             the note already has a block marked with this proposal's id whose text differs
     target_uncommitted        (git) the note has changes that are not committed
     git_failed                (git) add or commit failed: the note is restored and unstaged
     io_error                  the file system refused (the errno name is in the reason)
@@ -121,6 +122,8 @@ _REASONS = {
     "ambiguous_path": "two names in the vault match the target path (NFC and NFD spellings)",
     "other_spelling": "a folder or note on the target path exists only under another spelling (letter case or a "
                       "look-alike letter); use the spelling the vault has",
+    "block_altered": "the note already has a block marked with this proposal's id, and it is not this proposal's "
+                     "text (edited, or marked by hand): look at the note before deciding again",
     "body_contains_marker": "the text contains the reserved marker 'memory-gate:proposal=' or the heading of a "
                             "writer's block ('Added via Memory Gate (')",
     "target_missing": "base_hash is set but the note does not exist",
@@ -146,6 +149,10 @@ class Refused(Exception):
         text = _REASONS.get(code, code)
         self.reason = f"{code}: {text}" + (f" ({extra})" if extra else "")
         super().__init__(self.reason)
+
+
+class VaultBusy(Exception):
+    """Another writer run holds the vault's lock on this machine."""
 
 
 class _Changed(Exception):
@@ -191,24 +198,37 @@ def append_block(existing: str, block: str) -> str:
     return existing + separator(existing) + block
 
 
-def ends_with_block(text: str, proposal_id: int, body: str) -> bool:
-    """True when `text` already ends with the block of this proposal (any date and consumer in the header)."""
+def find_block(text: str, proposal_id: int, body: str) -> bool | None:
+    """Whether `text` already holds the block of this proposal, anywhere in the note.
+
+    True: the whole block is there (any date and consumer in the header), so there is nothing to write. None: the
+    note has no line that opens a block for this proposal. False: such a line is there, but what follows is not this
+    proposal's block (someone edited it, or the line was put there by hand): appending a second block with the same
+    id would be wrong, and so would calling the item written.
+
+    The block need not be the last thing in the note. A write whose outcome was never recorded (a crash, or a
+    claim released while the writer was still at work) can be followed by other writes to the same note before the
+    item comes back; looking only at the end of the note then appended the same block twice."""
     opening = f"<!-- {MARKER}{proposal_id} -->\n"
     tail = f"\n{body}\n<!-- /{MARKER}{proposal_id} -->\n"
-    if not text.endswith(tail):
-        return False
-    start = text.rfind(opening)
-    if start < 0 or (start > 0 and not text[:start].endswith("\n")):
-        return False
-    header_and_body = text[start + len(opening):]
-    header, sep, rest = header_and_body.partition("\n\n")
-    return (
-        bool(sep)
-        and header.startswith("## Added via Memory Gate (")
-        and header.endswith(")")
-        and "\n" not in header
-        and "\n" + rest == tail
-    )
+    seen = False
+    start = text.find(opening)
+    while start >= 0:
+        if start == 0 or text[start - 1] == "\n":  # the marker is a line of its own
+            seen = True
+            header, sep, rest = text[start + len(opening):].partition("\n\n")
+            if (sep and header.startswith("## Added via Memory Gate (") and header.endswith(")")
+                    and "\n" not in header and ("\n" + rest).startswith(tail)):
+                return True
+        start = text.find(opening, start + 1)
+    return False if seen else None
+
+
+def ends_with_block(text: str, proposal_id: int, body: str) -> bool:
+    """True when `text` ends with the block of this proposal (any date and consumer in the header)."""
+    tail = f"\n{body}\n<!-- /{MARKER}{proposal_id} -->\n"
+    return text.endswith(tail) and find_block(text[text.rfind(f"<!-- {MARKER}{proposal_id} -->\n"):],
+                                              proposal_id, body) is True
 
 
 # ---------------------------------------------------------------------------------------------- path resolution
@@ -439,7 +459,12 @@ def _git_env() -> dict[str, str]:
 
 
 class Git:
-    """git in the vault work tree. Hooks, signing and fsmonitor are off for every call."""
+    """git in the vault work tree. Hooks, signing, fsmonitor and automatic maintenance are off for every call.
+
+    Automatic maintenance: after a commit git may start `git gc --auto` (or `git maintenance run --auto`) in the
+    background. In a repository with many loose objects, as right after a vault's first `git add`, every commit of
+    a run started one more, they ran side by side and each wrote its own pack: 200 writes filled a disk. The
+    writer never starts it; packing the vault's repository is the owner's job (`git gc`, see the docs)."""
 
     def __init__(self, vault: Path, executable: str = "git") -> None:
         self.vault = vault
@@ -449,6 +474,7 @@ class Git:
         cmd = [
             self.executable, "-C", str(self.vault),
             "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false",
+            "-c", "gc.auto=0", "-c", "maintenance.auto=false",
             *args,
         ]
         proc = subprocess.run(cmd, capture_output=True, env=_git_env(), timeout=120, check=False)
@@ -496,6 +522,12 @@ class Git:
         out = self.run("log", "-1", "--format=%H", "--", rel, check=False).stdout.decode().strip()
         return out or None
 
+    def commit_that_added(self, rel: str, text: str) -> str | None:
+        """The newest commit that changed how often `text` occurs in the note: for a block's opening marker, the
+        commit that wrote the block."""
+        out = self.run("log", "-1", "--format=%H", f"-S{text}", "--", rel, check=False).stdout.decode().strip()
+        return out or None
+
     def unstage(self, rel: str) -> None:
         if self.has_head():
             self.run("reset", "-q", "--", rel, check=False)
@@ -527,8 +559,15 @@ class Vault:
 
     @contextmanager
     def locked(self) -> Iterator[None]:
-        """Serialise writers of this vault on this machine (flock on the root folder)."""
-        fcntl.flock(self.root_fd, fcntl.LOCK_EX)
+        """One writer run at a time on this vault and this machine (flock on the root folder, held for the whole
+        run). Raises VaultBusy at once when another run holds it.
+
+        For the whole run, not for each write: a second writer with the same database role would otherwise read
+        the first one's open claims in mg.my_claims and "resume" items that are being written right now."""
+        try:
+            fcntl.flock(self.root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise VaultBusy from None
         try:
             yield
         finally:
@@ -558,9 +597,12 @@ class Vault:
         if data is None:
             return False
         try:
-            return ends_with_block(data.decode("utf-8"), item.proposal_id, item.body)
+            found = find_block(data.decode("utf-8"), item.proposal_id, item.body)
         except UnicodeDecodeError:
             return False
+        if found is False:
+            raise Refused("block_altered")
+        return found is True
 
     def plan(self, item: Item) -> Plan:
         """Dry run: what apply() would do, without creating, writing or committing anything."""
@@ -636,7 +678,11 @@ class Vault:
             except (GitError, OSError, subprocess.SubprocessError):
                 self.git.unstage(loc.rel)
                 raise Refused("git_failed") from None
-        return self.git.last_commit_of(loc.rel) or f"sha256:{sha256_hex(data)}"
+        # The block may sit in the middle of the note by now, under later commits: its own commit is the one that
+        # brought its marker in, not the note's latest.
+        marker = f"<!-- {MARKER}{item.proposal_id} -->"
+        return (self.git.commit_that_added(loc.rel, marker) or self.git.last_commit_of(loc.rel)
+                or f"sha256:{sha256_hex(data)}")
 
     def _make_folders(self, loc: Location) -> list[tuple[int, str]]:
         """Create the missing folders; loc.dir_fd becomes the note's folder. Returns (parent fd, name) pairs of
@@ -769,6 +815,7 @@ class Result:
     resumed: int = 0
     errors: int = 0
     dry_run: bool = False
+    busy: bool = False  # another run held the vault's lock: this one did nothing
     would: Counter = field(default_factory=Counter)  # dry run: write, already_present, fail:<code>
     written_ids: list[int] = field(default_factory=list)
     failed_ids: list[int] = field(default_factory=list)
@@ -781,6 +828,8 @@ class Result:
         if self.dry_run:
             parts = " ".join(f"{k}={v}" for k, v in sorted(self.would.items())) or "nothing"
             return f"dry run, nothing claimed or written: {parts}"
+        if self.busy:
+            return "writer did nothing: another writer run holds this vault"
         failed = sum(self.failed.values())
         by_reason = ",".join(f"{k}={v}" for k, v in sorted(self.failed.items()))
         line = (
@@ -873,22 +922,15 @@ def run_writer(
         log.info("writer starting: git=%s dry_run=%s require_base_hash=%s", "on" if use_git else "off",
                  dry_run, require_base_hash)
 
-        resumed = _items(cur, "SELECT * FROM mg.my_claims ORDER BY proposal_id", resumed=True)
-        if vault.git is not None:
-            _check_staged(vault.git, [i.target_path for i in resumed], vault)
-        queued = _items(cur, "SELECT * FROM mg.write_queue ORDER BY proposal_id", resumed=False)
-        handled = 0
-        for item in resumed + queued:
-            if max_items is not None and handled >= max_items:
-                break
-            handled += 1
-            if dry_run:
-                plan = vault.plan(item)
-                key = plan.action if plan.action != "fail" else f"fail:{plan.reason.split(':', 1)[0]}"
-                result.would[key] += 1
-                log.info("dry run: proposal %d would %s", item.proposal_id, key.replace("fail:", "fail with "))
-                continue
-            _process(cur, vault, item, result, now)
+        if dry_run:  # reads only: no lock, so that a plan can be made while a run is at work
+            _run_items(cur, vault, result, dry_run, max_items, now)
+        else:
+            try:
+                with vault.locked():
+                    _run_items(cur, vault, result, dry_run, max_items, now)
+            except VaultBusy:
+                result.busy = True
+                log.info("another writer run holds this vault: nothing claimed, nothing written")
     except psycopg2.Error as exc:
         db_error(log, exc, "writer")
         result.errors += 1
@@ -897,6 +939,26 @@ def run_writer(
             vault.close()
         conn.close()
     return result
+
+
+def _run_items(cur: Any, vault: Vault, result: Result, dry_run: bool, max_items: int | None,
+               now: Callable[[], datetime]) -> None:
+    resumed = _items(cur, "SELECT * FROM mg.my_claims ORDER BY proposal_id", resumed=True)
+    if vault.git is not None:
+        _check_staged(vault.git, [i.target_path for i in resumed], vault)
+    queued = _items(cur, "SELECT * FROM mg.write_queue ORDER BY proposal_id", resumed=False)
+    handled = 0
+    for item in resumed + queued:
+        if max_items is not None and handled >= max_items:
+            break
+        handled += 1
+        if dry_run:
+            plan = vault.plan(item)
+            key = plan.action if plan.action != "fail" else f"fail:{plan.reason.split(':', 1)[0]}"
+            result.would[key] += 1
+            log.info("dry run: proposal %d would %s", item.proposal_id, key.replace("fail:", "fail with "))
+            continue
+        _process(cur, vault, item, result, now)
 
 
 def _process(cur: Any, vault: Vault, item: Item, result: Result, now: Callable[[], datetime]) -> None:
@@ -921,8 +983,7 @@ def _process(cur: Any, vault: Vault, item: Item, result: Result, now: Callable[[
         return cur.fetchone() is not None
 
     try:
-        with vault.locked():
-            applied = vault.apply(item, now(), still_claimed)
+        applied = vault.apply(item, now(), still_claimed)
     except _Lost:
         result.skipped += 1
         log.warning("proposal %d: the claim was released before the write; vault not touched", pid)

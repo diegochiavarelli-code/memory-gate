@@ -129,6 +129,7 @@ the proposer sees only `failed`.
 | `base_hash_required` | `--require-base-hash` and a proposal without `base_hash` targets an existing note |
 | `too_large` | the note is over 16 MiB |
 | `not_text` | the note is not UTF-8 text |
+| `block_altered` | the note already has a block marked with this proposal's id, and its text is not the proposal's |
 | `target_uncommitted` | with git: the note has changes that are not committed |
 | `git_failed` | with git: `git add` or `git commit` failed; the note is restored and unstaged |
 | `io_error` | the file system refused (the errno name is in the reason) |
@@ -143,22 +144,33 @@ Paths are normalised to NFC, like the sync does. Each write goes to a hidden tem
 flushed to disk and renamed over the note. An existing note keeps its mode; a new note is linked into place
 without overwriting anything. The note is read again right before the rename: if it changed, a proposal with
 `base_hash` fails `stale_base`, one without is appended to the new text (three attempts, then `stale_base`).
-Writers on the same machine and vault take turns (`flock` on the vault folder).
+One run at a time works on a vault: a run holds a lock on the vault folder (`flock`) from start to end, and a
+second run started meanwhile on the same machine does nothing and exits 0 (`writer did nothing: another writer
+run holds this vault`). `--dry-run` takes no lock.
 
 ### Git
 
 On with `--git`, off with `--no-git`, and by default on when the vault is inside a git work tree. Each write is
-committed alone (`git add -- PATH` and `git commit -- PATH`, hooks, signing and fsmonitor disabled) by
+committed alone (`git add -- PATH` and `git commit -- PATH`; hooks, signing, fsmonitor and git's automatic
+maintenance disabled) by
 "Memory Gate writer <writer@memory-gate.invalid>" with the message `memory-gate: proposal 12 from alice`.
 `written_ref` is the commit id. Without git, `written_ref` is `sha256:<hash of the new file>`.
+
+The writer never starts `git gc`: after a commit git would start one in the background by itself, and in a
+repository with many loose objects (right after a vault's first `git add`) every commit of a run started one
+more, side by side, each writing its own pack. Pack the vault's repository yourself (`git gc`, once after the
+first commit and then now and again).
 
 The writer refuses to start (exit 2) when the work tree has staged changes, other than the notes of its own
 unfinished claims. `--git` on a folder that is not inside a work tree, or without the `git` command, is refused too.
 
 ### Crash recovery
 
-If the note already ends with the exact block of an item (marker, header line, same text), nothing is written
-again and the item is marked written; with git, a pending change of that note is committed first. This covers:
+If the note already holds the exact block of an item (marker, header line, same text), anywhere in the note,
+nothing is written again and the item is marked written; with git, a pending change of that note is committed
+first. If the note holds a block marked with the item's id whose text is not the item's (edited by hand, or a
+marker typed in), the item fails `block_altered`: a second block with the same id would be wrong, and so would
+calling it written. This covers:
 
 - a crash after the claim and before the write: the next run resumes the claim and writes;
 - a crash between the write and `mark_written`: the next run finds the block and only records it;

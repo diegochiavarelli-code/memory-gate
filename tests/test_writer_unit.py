@@ -18,6 +18,7 @@ from memory_gate.writer import (
     append_block,
     consumer_label,
     ends_with_block,
+    find_block,
     inspect,
     locate,
     render_block,
@@ -445,3 +446,69 @@ def test_dry_run_plan_changes_nothing(vault, tmp_path):
     finally:
         v.close()
     assert snapshot(tmp_path) == before
+
+
+# ------------------------------------------------------------------- a block that is not at the end of the note
+
+
+def test_find_block_anywhere_in_the_note():
+    mine = render_block(7, "A new line.", "alice", WHEN)
+    later = render_block(8, "Another line.", "bob", WHEN)
+    assert find_block("# Plan\n", 7, "A new line.") is None
+    assert find_block("# Plan\n\n" + mine, 7, "A new line.") is True
+    assert find_block("# Plan\n\n" + mine + "\n" + later, 7, "A new line.") is True  # followed by another block
+    assert find_block("# Plan\n\n" + mine + "\nA line typed by a person.\n", 7, "A new line.") is True
+    assert find_block("# Plan\n\n" + later, 7, "A new line.") is None
+    edited = mine.replace("A new line.", "A new line, edited by hand.")
+    assert find_block("# Plan\n\n" + edited, 7, "A new line.") is False
+    assert find_block("# Plan\n\n<!-- memory-gate:proposal=7 -->\nnot a block\n", 7, "A new line.") is False
+    assert find_block("text <!-- memory-gate:proposal=7 -->\n", 7, "A new line.") is None  # not a line of its own
+    assert find_block("# Plan\n\n" + edited + "\n" + mine, 7, "A new line.") is True  # one exact block is enough
+    assert ends_with_block("# Plan\n\n" + mine, 7, "A new line.")
+    assert not ends_with_block("# Plan\n\n" + mine + "\n" + later, 7, "A new line.")
+
+
+def test_a_block_followed_by_other_text_is_not_written_again(vault):
+    """The write happened, its outcome was never recorded, and another write reached the same note before the
+    item came back: the block is found where it is, not appended a second time."""
+    path = vault / "Projects/plan.md"
+    v = Vault(vault)
+    try:
+        v.apply(item(pid=7), WHEN)
+        v.apply(item(pid=8, body="Another line.", consumer="bob"), WHEN)
+        before = path.read_bytes()
+        again = v.apply(item(pid=7), WHEN)
+        assert again.already and path.read_bytes() == before
+        assert v.plan(item(pid=7)).action == "already_present"
+    finally:
+        v.close()
+    assert path.read_text(encoding="utf-8").count("<!-- memory-gate:proposal=7 -->") == 1
+
+
+def test_a_block_edited_by_hand_is_neither_written_again_nor_called_written(vault):
+    path = vault / "Projects/plan.md"
+    v = Vault(vault)
+    try:
+        v.apply(item(pid=7), WHEN)
+        path.write_text(path.read_text(encoding="utf-8").replace("A new line.", "A new line, edited."),
+                        encoding="utf-8")
+        before = path.read_bytes()
+        assert code_of(v.apply, item(pid=7), WHEN) == "block_altered"
+        assert v.plan(item(pid=7)).reason.startswith("block_altered:")
+        assert path.read_bytes() == before
+    finally:
+        v.close()
+
+
+def test_one_writer_run_at_a_time_holds_the_vault(vault):
+    first, second = Vault(vault), Vault(vault)
+    try:
+        with first.locked():
+            with pytest.raises(writer.VaultBusy):
+                with second.locked():
+                    pass
+        with second.locked():  # free again once the first run is over
+            pass
+    finally:
+        first.close()
+        second.close()

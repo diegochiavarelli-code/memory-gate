@@ -157,10 +157,13 @@ Component documents point here.
 - **W3 A small race with editors.** The re-read before the rename narrows, but cannot close, the window in which
   another program can change the note; an editor that writes the note in that window loses its change to the
   rename. With git the previous content is in the history.
-- **W4 One writer per vault.** Writers are serialised with `flock` on one machine only. Two writers on different
-  machines sharing a vault (for example over a network file system) are not supported.
+- **W4 One writer per vault.** One run at a time holds the vault (`flock`), on one machine only. Two writers on
+  different machines sharing a vault (for example over a network file system) are not supported: the claim in
+  the database still lets only one of them write an item, but a writer that shares its database role with another
+  could resume the other's unfinished claim.
 - **W5 Git and file attributes.** With git, a note with uncommitted changes fails `target_uncommitted` and waits
-  for a person to commit (then `requeue`). Only the file mode of a note is kept on rewrite, not its owner or
+  for a person to commit (then `requeue`). The writer switches git's automatic maintenance off for its own
+  commits: packing the repository (`git gc`) is the owner's job. Only the file mode of a note is kept on rewrite, not its owner or
   extended attributes.
 - **W6 Leftover temporary files.** A crash in the middle of a write can leave a hidden `.mg-*.tmp` file next to the
   note. The sync ignores it (hidden), git shows it as untracked; delete it.

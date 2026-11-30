@@ -146,6 +146,10 @@ DECLARE
   v_id       bigint;
 BEGIN
   IF p_idempotency_key IS NOT NULL THEN
+    -- The lock of the guard trigger, taken before the lookup: a retry that runs while the first call is still
+    -- inserting waits here and then finds its row. Without it the retry went on to the insert, and when the first
+    -- call had filled the daily cap the trigger answered "cap reached" for a proposal that was in fact stored.
+    PERFORM pg_advisory_xact_lock(hashtextextended('mg.proposals:' || v_consumer, 0));
     SELECT p.id INTO v_id FROM mg.proposals p
      WHERE p.consumer = v_consumer AND p.idempotency_key = p_idempotency_key;
     IF v_id IS NOT NULL THEN
