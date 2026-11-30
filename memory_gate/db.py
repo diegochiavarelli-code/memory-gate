@@ -29,6 +29,13 @@ log = logging.getLogger("memory_gate.db")
 MAX_QUERY = 500
 MAX_PATH = 1000
 EXCERPT = 300
+# fetch returns a slice of a note, so that one large note cannot flood a client's context.
+FETCH_DEFAULT_CHARS = 50_000
+FETCH_MAX_CHARS = 200_000
+# The largest offset whose slice still fits Postgres integer arithmetic (substr takes a 1-based int4 start, and the
+# end of the slice is start plus length). The sync copies files of at most 1 MiB, so an offset this large is past
+# the end of every note anyway.
+FETCH_MAX_OFFSET = 2**31 - 1 - FETCH_MAX_CHARS - 1
 
 
 class GateError(RuntimeError):
@@ -219,23 +226,35 @@ class Database:
             for r in rows
         ]
 
-    def fetch(self, consumer: str, path: str) -> dict[str, Any] | None:
-        """The note, or None both when it does not exist and when this consumer cannot read it."""
+    def fetch(
+        self, consumer: str, path: str, offset: int = 0, max_chars: int = FETCH_DEFAULT_CHARS
+    ) -> dict[str, Any] | None:
+        """A slice of the note, or None both when it does not exist and when this consumer cannot read it.
+
+        `offset` and `max_chars` are clamped, never refused, so no value of theirs can turn "not found" into another
+        answer. The slice is cut by Postgres (substr and char_length count characters of the database encoding,
+        never bytes: a slice cannot end inside a character) in the same statement that reads the hash, so the
+        text, total_chars and content_hash of one answer belong to one version of the note; only the slice travels
+        to this process. content_hash is always the hash of the whole note."""
         path = (path or "").strip()
+        offset = max(0, min(int(offset), FETCH_MAX_OFFSET))
+        max_chars = max(1, min(int(max_chars), FETCH_MAX_CHARS))
         if not path or len(path) > MAX_PATH or not _storable(path):  # no note has such a path: "not found"
             return None
         with self._cursor(consumer, readonly=True) as cur:
             cur.execute(
                 """
-                SELECT path, scope, title, content, content_hash, modified_at
+                SELECT path, scope, title, substr(content, %s, %s) AS content, char_length(content) AS total_chars,
+                       content_hash, modified_at
                   FROM mg.readable_notes
                  WHERE path = %s
                 """,
-                (path,),
+                (offset + 1, max_chars, path),
             )
             r = cur.fetchone()
         if r is None:
             return None
+        returned = len(r["content"])
         return {
             "path": r["path"],
             "scope": r["scope"],
@@ -243,6 +262,10 @@ class Database:
             "content": r["content"],
             "content_hash": r["content_hash"],
             "modified_at": _iso(r["modified_at"]),
+            "total_chars": r["total_chars"],
+            "offset": offset,
+            "returned_chars": returned,
+            "truncated": offset + returned < r["total_chars"],
         }
 
     def recent(self, consumer: str, days: int = 7, limit: int = 20) -> list[dict[str, Any]]:

@@ -10,7 +10,7 @@ the [threat model](threat-model.md).
 | Vault folder | a folder of Markdown notes, usually a git work tree: the source of truth | files on one machine | [`kit/VAULT_SCHEMA.md`](../kit/VAULT_SCHEMA.md) |
 | `memory-gate-sync` | copies the folder into `mg.notes`, one transaction per run | a LOGIN role in `mg_sync` | [sync.md](sync.md) |
 | Postgres, schema `mg` | notes by scope, proposals, outcomes, history, path policy | owned by a dedicated owner role | [`schema/README.md`](../schema/README.md) |
-| `memory-gate` | the MCP server: five tools over HTTP | one LOGIN role per consumer | [server.md](server.md) |
+| `memory-gate` | the MCP server: five tools over HTTP, or over standard input and output for one local consumer | one LOGIN role per consumer | [server.md](server.md) |
 | `memory-gate-review` | the terminal tool of the person who approves | a LOGIN role in `mg_approver` | [review-and-writer.md](review-and-writer.md) |
 | `memory-gate-writer` | appends approved proposals to the vault | a LOGIN role in `mg_writer` | [review-and-writer.md](review-and-writer.md) |
 | `memory-gate-pending` | tells a scheduled job whether proposals wait: one line and an exit code | a LOGIN role in `mg_notifier`, or the approver's | [review-and-writer.md](review-and-writer.md#knowing-that-something-waits) |
@@ -149,6 +149,8 @@ The rule "this assistant may read these notes" is checked by Postgres, not by th
 - **The server holds no privilege of its own.** It has no database account. For each call it connects as the
   calling consumer's LOGIN role and closes the connection afterwards. What remains for the server to get right is
   which consumer is calling; that is checked in two places (the token, and the request the token arrived on).
+  In the local stdio mode there is one consumer per process, fixed at start, and the process holds that
+  consumer's DSN alone.
 - **`session_user`, not `current_user`.** Inside a `SECURITY DEFINER` function `current_user` is the function's
   owner, who can read everything. `session_user` stays the role that authenticated. `SET ROLE` can only switch to
   a role the login role is already a member of, so it cannot widen what `session_user` grants.
@@ -203,6 +205,7 @@ No role combines reading notes, deciding and writing. The verifier fails when a 
 | A hidden note answers like a missing one | a consumer must not learn that a path exists | harder debugging: "not found" has two meanings |
 | Full-text search in Postgres, no embeddings | nothing leaves the database; no model or key to run | no semantic search; a sequential scan of readable notes (D4) |
 | Static bearer tokens, one per consumer | small, testable, no authorization server to run | no OAuth, no expiry; clients that only speak OAuth cannot connect ([connecting-clients.md](connecting-clients.md)) |
+| A local stdio mode for one consumer, without a token | clients that start their servers as child processes can connect; the consumer is fixed when the process starts | the client's configuration holds a database credential, so the server's own checks can be bypassed by connecting directly; the database's cannot ([server.md](server.md#what-changes-in-the-trust-model)) |
 | Approval in a terminal tool | the smallest surface on which to make hostile text visible | no web interface, no notifications (W8) |
 | The approval queue is observable, not announced | `memory-gate-pending` gives a scheduled job counts and an exit code through a role that can read nothing else; the channel (mail, chat, desktop) is the operator's own tool, so no network code and no channel secret live here | one more thing to schedule; the job repeats itself until the queue is empty |
 | Every decision carries the revision the person saw | an approval cannot land on a state the person did not look at | the revision has to be typed |

@@ -122,6 +122,34 @@ def test_full_path_over_http(server):
     assert consumer == db.role("gate_bob")
 
 
+def test_fetch_returns_bounded_slices_over_http(server):
+    base, tokens, _, db = server
+    text = "0123456789" * 6_000  # 60,000 characters: more than one default slice
+    db.add_note("Projects/long.md", text, title="Long")
+    listed = rpc(base, tokens["alice"], "tools/list", {}, rid=2).json()["result"]["tools"]
+    schema = next(t for t in listed if t["name"] == "fetch")["inputSchema"]
+    assert list(schema["properties"]) == ["path", "offset", "max_chars"] and schema["required"] == ["path"]
+
+    def fetch(**arguments):
+        result = tool(base, tokens["alice"], "fetch", {"path": "Projects/long.md", **arguments})
+        assert not result.get("isError"), result
+        assert result["structuredContent"] == json.loads(result["content"][0]["text"])
+        return result["structuredContent"]["note"]
+
+    first = fetch()
+    assert (first["offset"], first["returned_chars"], first["total_chars"], first["truncated"]) == (
+        0, 50_000, 60_000, True)
+    rest = fetch(offset=first["offset"] + first["returned_chars"])
+    assert (rest["offset"], rest["returned_chars"], rest["truncated"]) == (50_000, 10_000, False)
+    assert first["content"] + rest["content"] == text
+    assert first["content_hash"] == rest["content_hash"] == db.one(
+        "admin", "SELECT content_hash FROM mg.notes WHERE path = 'Projects/long.md'")
+    assert fetch(offset=10**9, max_chars=-3)["content"] == ""
+    hidden = tool(base, tokens["bob"], "fetch", {"path": "Finance/budget.md", "offset": 10**9, "max_chars": 0})
+    missing = tool(base, tokens["bob"], "fetch", {"path": "Finance/nothing.md", "offset": 10**9, "max_chars": 0})
+    assert hidden["isError"] is True and hidden["content"] == missing["content"]
+
+
 def test_server_log_holds_no_queries_paths_texts_tokens_or_dsns(server):
     base, tokens, proc, db = server
     tool(base, tokens["alice"], "search", {"query": "zebraquerymarker"})
