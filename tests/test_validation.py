@@ -76,6 +76,12 @@ def test_luhn():
         ("Projects//x.md", "segment"),
         ("./Projects/x.md", "segment"),
         ("Projects/", "segment"),
+        (".git/hooks/x.md", "starts with '.'"),
+        ("a.b/.hidden.md", "starts with '.'"),
+        ("Projects/.obsidian/x.md", "starts with '.'"),
+        ("Projects/plan.txt", "ends in '.md'"),
+        ("Projects/plan", "ends in '.md'"),
+        ("Projects/plan.md.sh", "ends in '.md'"),
     ],
 )
 def test_bad_target_paths(path, fragment):
@@ -84,7 +90,7 @@ def test_bad_target_paths(path, fragment):
     assert fragment in str(info.value)
 
 
-@pytest.mark.parametrize("path", ["Projects/My Notes/café.md", "Journal/2026-01-01.md", "a.b/.hidden.md"])
+@pytest.mark.parametrize("path", ["Projects/My Notes/café.md", "Journal/2026-01-01.md", "a.b/v1.2 notes.MD"])
 def test_good_target_paths(path):
     assert check_proposal("Some text.", path).target_path == path
 

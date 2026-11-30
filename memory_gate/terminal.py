@@ -74,18 +74,28 @@ def _columns(ch: str) -> int:
 
 
 def wrap(line: str, width: int) -> list[str]:
-    """`line` (one line, already neutralised) cut into rows of at most `width` terminal columns. Never empty."""
+    """`line` (one line, already neutralised) cut into rows of at most `width` terminal columns. Never empty.
+
+    A row ends after its last space when it has one, so that words stay whole and the text reads as it was written;
+    a word longer than a row is cut where the row ends. Joined, the rows are the line: nothing is added or dropped.
+    """
     width = max(width, 8)
     rows: list[str] = []
     row: list[str] = []
     used = 0
+    after_space = 0  # how many characters of the row end with its last space; 0 when it has none
     for ch in line:
         columns = _columns(ch)
-        if row and used + columns > width:
-            rows.append("".join(row))
-            row, used = [], 0
+        while row and used + columns > width:
+            keep = after_space if 0 < after_space < len(row) else len(row)
+            rows.append("".join(row[:keep]))
+            row = row[keep:]
+            used = sum(_columns(c) for c in row)
+            after_space = 0
         row.append(ch)
         used += columns
+        if ch == " ":
+            after_space = len(row)
     rows.append("".join(row))
     return rows
 

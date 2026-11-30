@@ -142,7 +142,8 @@ class Reviewer:
             ("created", _when(row.get("created_at")) + " UTC" if row.get("created_at") else None),
             ("consumer", _cell(row["consumer"])),
             ("target_path", _cell(row["target_path"])),
-            ("source", _cell(row["source"]) if "source" in row else None),
+            # Free text from the consumer, shown with who says it: "source: the writer" proves nothing.
+            ("source", f"(stated by the consumer) {_cell(row['source'])}" if row.get("source") else None),
             ("base_hash", _cell(row["base_hash"]) if "base_hash" in row else None),
             ("decided_by", _cell(row["decided_by"]) if "decided_by" in row else None),
             ("claimed_by", _cell(row["claimed_by"]) if row.get("claimed_by") else None),
@@ -160,6 +161,9 @@ class Reviewer:
         if contains_marker(body):
             self.out(f"{'warning:':<13} the text contains the reserved marker '{MARKER}' or the heading of a "
                      "writer's block: the writer will refuse it")
+        if "<!--" in body or "-->" in body:
+            self.out(f"{'warning:':<13} the text contains an HTML comment: it is hidden when the note is rendered, "
+                     "and an assistant reading the note still sees it")
         if vault is not None:
             self.out(f"{'vault:':<13} {self._vault_check(vault, row)}")
         # Every row printed here carries a prefix. A line longer than the terminal is cut by this tool, not left

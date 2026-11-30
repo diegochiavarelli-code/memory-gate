@@ -135,7 +135,7 @@ docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm sync
     created:      2026-11-29 21:46 UTC
     consumer:     alice
     target_path:  Projects/garden-planner.md
-    source:       demo/try.py
+    source:       (stated by the consumer) demo/try.py
     base_hash:    -
     length:       69 characters, 1 line(s)
     vault:        the note exists; no base_hash, so the text is appended without checking the note's content

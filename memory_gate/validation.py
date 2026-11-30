@@ -200,6 +200,18 @@ def check_target_path(path: str) -> str:
     return path
 
 
+def check_note_target(path: str) -> str:
+    """The two rules the writer applies to every target, on top of the shape: a note is a .md file, and no segment
+    is hidden. A proposal the writer would always refuse is refused when it is filed, before it takes a person's
+    time (the writer still checks both)."""
+    if any(segment.startswith(".") for segment in path.split("/")):
+        raise ProposalRejected("target_path has a segment that starts with '.' (hidden files and folders such as "
+                               "'.git' or '.obsidian' are not notes)")
+    if not path.lower().endswith(".md"):
+        raise ProposalRejected("target_path must be a Markdown note: a path that ends in '.md'")
+    return path
+
+
 def check_proposal(
     body: str | None,
     target_path: str | None,
@@ -224,6 +236,7 @@ def check_proposal(
         raise ProposalRejected(f"text contains '{RESERVED_HEADING}' (or a look-alike of it), the heading the writer "
                                "puts on the blocks it adds: reword it and propose again")
     check_target_path(target_path)
+    check_note_target(target_path)
     if source is not None and len(source) > MAX_SOURCE:
         raise ProposalRejected(f"source is longer than {MAX_SOURCE} characters")
     if idempotency_key is not None and len(idempotency_key) > MAX_IDEMPOTENCY_KEY:

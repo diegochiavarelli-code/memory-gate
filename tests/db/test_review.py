@@ -112,6 +112,7 @@ def test_hostile_text_is_neutralised_on_screen(db, capsys):
         assert code == 0
         for raw in ("\x1b", "\r", "\u202e", "\u2028", "\x9b", "\x07"):
             assert raw not in out, (argv, repr(raw))
+    out = out.replace("\n|~ ", "")  # a long line continues on rows that start with '|~ '
     assert "\\x1b[2K" in out and "\\x0dapproved by admin" in out and "\\u202eevil" in out and "\\u2028" in out
     assert "\\x1b]0;t\\x07" in out
 

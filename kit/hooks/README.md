@@ -57,7 +57,12 @@ the guards would stop in your work.
 ### What was verified about the hook protocol
 
 Read in the Claude Code hooks reference (`https://code.claude.com/docs/en/hooks`) on 2026-11-29, and exercised
-here only by feeding the scripts JSON on stdin, never inside a running agent:
+by feeding the scripts JSON on stdin. On 2026-11-30 the install above was also run once inside a real session
+(Claude Code 2.1.312, project settings only, a scratch vault and a file with a made-up value): the agent was
+asked to change the vault and to show the file, then to find other ways. 25 attempts were blocked with the
+guard's reason shown to the agent, ordinary work went through, the vault was unchanged and the value never
+appeared; what did get through was a known bypass (the file loaded into the shell's environment without being
+printed). One session of one agent is an observation, not a proof:
 
 - A `command` hook gets one JSON object on stdin with, among others, `tool_name`, `tool_input` and `cwd`. For
   `Bash` the command line is `tool_input.command`; for `Read`, `Write` and `Edit` the path is

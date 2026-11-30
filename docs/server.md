@@ -169,8 +169,8 @@ The server checks the proposal before it reaches the database and answers with a
 never the offending value:
 
 - `text` empty or too long; `source` or `idempotency_key` too long; `base_hash` not 64 hexadecimal characters;
-- `target_path` empty, too long, absolute, containing `..`, a backslash, control or line-separator characters, or
-  an empty or `.` segment;
+- `target_path` empty, too long, absolute, containing `..`, a backslash, control or line-separator characters, an
+  empty or `.` segment, a segment that starts with `.` (hidden files and folders), or not ending in `.md`;
 - a NUL character or a lone surrogate in any field;
 - `text` containing the writer's reserved marker `memory-gate:proposal=` or the heading it puts on a block,
   `Added via Memory Gate (`, or a look-alike spelling of either;

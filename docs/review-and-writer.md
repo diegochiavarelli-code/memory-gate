@@ -49,8 +49,10 @@ terminal is cut by the tool itself, and its further rows are prefixed with `|~ `
 line would wrap into rows without a prefix, and a text padded with spaces could draw rows that look like the
 tool's own. So a proposal cannot hide part of itself or imitate the lines around it.
 
-`show` adds a warning when the text contains invisible or control characters, with their number, and when it
-contains the writer's reserved marker or the heading of a block.
+`show` adds a warning when the text contains invisible or control characters, with their number; when it
+contains the writer's reserved marker or the heading of a block; and when it contains an HTML comment, which a
+Markdown viewer hides and an assistant reading the note still sees. The `source` field is free text from the
+consumer and is shown as such (`(stated by the consumer) ...`): it proves nothing about where a text comes from.
 
 ### Exit codes
 

@@ -42,11 +42,13 @@ Two cases read in the vendors' own documentation on 2026-11-29:
 
 Client products change quickly. Check the linked pages before you rely on either statement.
 
-## Client configurations from the vendors' documentation (not run)
+## Client configurations from the vendors' documentation
 
-The syntax below was read in each client's official documentation on 2026-11-29. The clients were
-**not** run against Memory Gate for this page. The server side was exercised with `curl` and with the demo's own
-client (`demo/mcp_client.py`).
+The syntax below was read in each client's official documentation on 2026-11-29. One of them was run: on
+2026-11-30 Claude Code 2.1.312 connected to the demo server with the JSON form below (the token in the
+`MEMORY_GATE_TOKEN` variable) and called the five tools. The Codex and Cursor configurations were **not** run
+against Memory Gate. The server side was also exercised with `curl` and with the demo's own client
+(`demo/mcp_client.py`).
 
 Replace `https://memory.example.com/mcp` with your endpoint and keep the token out of files you share.
 
