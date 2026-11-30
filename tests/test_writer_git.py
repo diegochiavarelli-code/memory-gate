@@ -224,3 +224,65 @@ def test_every_git_call_of_the_writer_switches_automatic_maintenance_off(repo, m
     for cmd in calls:
         settings = [cmd[i + 1] for i, word in enumerate(cmd[:-1]) if word == "-c"]
         assert "gc.auto=0" in settings and "maintenance.auto=false" in settings, cmd[:12]
+
+
+# ---------------------------------------------- a block found in place after a crash, with other changes around
+
+
+def _block(pid=3, body="Added text."):
+    return writer.render_block(pid, body, "alice", WHEN)
+
+
+def test_a_recovered_block_is_committed_when_it_is_the_whole_difference(repo):
+    """The write happened and its commit did not: the next run commits it, under the proposal's name."""
+    path = repo / "Projects/plan.md"
+    path.write_text(path.read_text(encoding="utf-8") + "\n" + _block(), encoding="utf-8")
+    v = Vault(repo, git=Git(repo))
+    try:
+        applied = v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert applied.already and git(repo, "status", "--porcelain") == ""
+    assert git(repo, "log", "-1", "--format=%s").strip() == "memory-gate: proposal 3 from alice"
+    assert applied.ref == git(repo, "rev-parse", "HEAD").strip()
+
+
+@pytest.mark.parametrize("edit", ["above", "below", "both"])
+def test_a_recovered_block_next_to_someone_elses_uncommitted_edit_is_not_committed(repo, edit):
+    """Committing the note would put that edit under the proposal's name: a person commits it, then requeue."""
+    path = repo / "Projects/plan.md"
+    text = path.read_text(encoding="utf-8")
+    if edit in ("above", "both"):
+        text = text.replace("# Plan", "# Plan, edited by hand")
+    text += "\n" + _block()
+    if edit in ("below", "both"):
+        text += "\nA line typed after the crash.\n"
+    path.write_text(text, encoding="utf-8")
+    head = git(repo, "rev-parse", "HEAD")
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(Refused) as info:
+            v.apply(item(), WHEN)
+        assert v.plan(item()).action == "already_present"  # the dry run reads, it does not commit
+    finally:
+        v.close()
+    assert info.value.code == "target_uncommitted"
+    assert git(repo, "rev-parse", "HEAD") == head and path.read_text(encoding="utf-8") == text
+    assert git(repo, "diff", "--cached", "--name-only") == ""
+
+
+def test_a_recovered_new_note_is_committed_only_when_it_is_the_block_alone(repo):
+    new = repo / "Ideas/new.md"
+    new.parent.mkdir()
+    new.write_text(_block(pid=4, body="A new idea."), encoding="utf-8")
+    v = Vault(repo, git=Git(repo))
+    try:
+        assert v.apply(item(target="Ideas/new.md", pid=4, body="A new idea."), WHEN).already
+        assert git(repo, "status", "--porcelain") == ""
+        other = repo / "Ideas/other.md"
+        other.write_text("Typed by hand.\n\n" + _block(pid=5, body="Another idea."), encoding="utf-8")
+        with pytest.raises(Refused) as info:
+            v.apply(item(target="Ideas/other.md", pid=5, body="Another idea."), WHEN)
+    finally:
+        v.close()
+    assert info.value.code == "target_uncommitted" and "Ideas/other.md" in git(repo, "status", "--porcelain")

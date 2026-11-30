@@ -7,6 +7,7 @@ problem, never the offending value.
 
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -121,17 +122,35 @@ def marker_form(text: str, *, strip_escapes: bool = True) -> str:
     return _WHITESPACE.sub("", text)
 
 
+_LINK = re.compile(r"\[([^\]\n]{0,300})\]\([^)\n]{0,2000}\)")  # [text](address): a viewer shows the text
+_TAG = re.compile(r"<[^<>]{0,2000}>")  # an HTML tag or comment: a viewer shows nothing of it
+_INLINE_MARKUP = str.maketrans("", "", "*_`~\\[]")  # emphasis, code, strike-through, escapes, loose brackets
+
+
+def _as_rendered(text: str) -> list[str]:
+    """`text` as written, and twice as a Markdown viewer would roughly show it: character references decoded
+    (`&#71;` is "G", `&lpar;` is "(") and inline markup dropped, then tags and comments dropped too. The checks
+    below look at all three, because the same reserved words can be spelled so that the file does not contain
+    them and the viewer shows them. Roughly: no list of rules follows every viewer."""
+    shown = _LINK.sub(r"\1", html.unescape(text)).translate(_INLINE_MARKUP)
+    return [text, shown, _TAG.sub("", shown)]
+
+
 def contains_marker(text: str) -> bool:
-    """True when `text` contains the writer's reserved marker, also spelled with look-alikes (see marker_form).
+    """True when `text` contains the writer's reserved marker, also spelled with look-alikes (see marker_form) or
+    through character references and inline markup (see _as_rendered).
 
     Both forms are checked, with and without the escape sequences: a terminal hides a sequence whole, a language
     model reading the raw note sees what is inside it."""
-    return any(RESERVED_MARKER in marker_form(text, strip_escapes=s) for s in (True, False))
+    return any(RESERVED_MARKER in marker_form(variant, strip_escapes=s)
+               for variant in _as_rendered(text) for s in (True, False))
 
 
 def contains_block_heading(text: str) -> bool:
-    """True when `text` contains the heading of a writer's block, also spelled with look-alikes (as the marker)."""
-    return any(_HEADING_FORM in marker_form(text, strip_escapes=s).translate(_HEADING_FOLD) for s in (True, False))
+    """True when `text` contains the heading of a writer's block, also spelled with look-alikes, character
+    references or inline markup (as the marker)."""
+    return any(_HEADING_FORM in marker_form(variant, strip_escapes=s).translate(_HEADING_FOLD)
+               for variant in _as_rendered(text) for s in (True, False))
 
 
 def _storable(value: str) -> bool:

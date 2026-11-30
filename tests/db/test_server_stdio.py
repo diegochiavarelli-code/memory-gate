@@ -224,7 +224,7 @@ def test_a_superuser_dsn_is_refused_over_stdio(vault):
         child.kill()
     assert code == 0
     assert len(protocol_only(out)) == 5 and b"Budget: tomato seeds" not in out
-    assert log.count("consumer=root connects with a superuser database role: refused") == 4
+    assert log.count("consumer=root connects with a database role that is more than a consumer (superuser): refused") == 4
     assert log.count("outcome=error:privileged_role") == 4
     assert vault.one("admin", "SELECT count(*) FROM mg.proposals") == 0
     password = vault.cluster.admin_params.get("password")

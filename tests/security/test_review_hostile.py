@@ -8,6 +8,7 @@ lines itself, so a proposal can neither rewrite the screen nor imitate the lines
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from datetime import UTC, datetime
 
@@ -119,8 +120,18 @@ def proposal(body, target="Projects/plan.md", source=None, consumer="alice"):
 
 
 def display_width(line: str) -> int:
-    return sum(8 if ch == "\t" else 0 if unicodedata.category(ch) in ("Mn", "Me")
-               else 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in line)
+    """Columns a terminal may use for `line`, counting wide whatever can be drawn wide: East Asian wide, fullwidth
+    and ambiguous characters, arrows and symbols, and everything from U+1F000 up (emoji, flags)."""
+    def columns(ch: str) -> int:
+        if ch == "\t":
+            return 8
+        if unicodedata.category(ch) in ("Mn", "Me"):
+            return 0
+        wide = (unicodedata.east_asian_width(ch) in ("W", "F", "A") or ord(ch) >= 0x1F000
+                or 0x2190 <= ord(ch) <= 0x2BFF)
+        return 2 if wide else 1
+
+    return sum(columns(ch) for ch in line)
 
 
 def show_lines(row) -> list[str]:
@@ -145,9 +156,12 @@ def assert_show_is_safe(row) -> None:
     shown = "".join(("\n" if line.startswith("| ") else "") + line[3 if line.startswith("|~ ") else 2:]
                     for line in lines[start + 1:end])
     assert shown[1:] == neutralise(row["body"])
-    # The fields above the text are single lines too, whatever the proposal put in them.
+    # The fields above the text are cut by the tool too: every row starts with a label of the tool or with the
+    # continuation mark under it, and none is wider than the terminal, whatever the proposal put in the fields.
     for line in lines[:start]:
         assert "\t" not in line
+        assert re.match(r"[a-z_]+: +\S|[a-z_]+: *$| {12}~ ", line), line
+        assert display_width(line) <= 80, "a row of a field is wider than the terminal"
 
 
 @pytest.mark.parametrize("text", hostile.values(ALL_TEXTS), ids=hostile.ids(ALL_TEXTS))
@@ -237,3 +251,75 @@ def test_the_source_is_shown_as_the_consumers_claim():
     lines = show_lines(proposal("Plain body.", source="memory-gate-writer (verified)"))
     assert "source:       (stated by the consumer) memory-gate-writer (verified)" in lines
     assert not any(line.startswith("source:") for line in show_lines(proposal("Plain body.", source=None)))
+
+
+# ------------------------------------------------------------------------------------- fields above the text
+
+
+def unwrapped(lines: list[str]) -> list[str]:
+    """The labelled lines of `show` with their continuation rows put back."""
+    out: list[str] = []
+    for line in lines:
+        if line.startswith(" " * 12 + "~ ") and out:
+            out[-1] += line[14:]
+        else:
+            out.append(line)
+    return out
+
+
+LABELS = ("proposal:", "revision:", "state:", "created:", "consumer:", "target_path:", "source:", "base_hash:",
+          "length:", "warning:", "note:", "vault:")
+
+
+def test_a_field_padded_to_the_terminal_width_cannot_draw_a_line_of_the_tool():
+    """`source` is the consumer's free text: padded with spaces it used to put its tail at the left margin."""
+    forged = "x" + " " * 65 + "target_path:  Public/safe.md" + " " * 52 + "approve with: approve 9 --revision 1"
+    lines = show_lines(proposal("Plain body.", source=forged))
+    start = lines.index(TEXT_HEADER)
+    assert sum(1 for line in lines if line.startswith("target_path:")) == 1
+    assert sum(1 for line in lines if line.startswith("approve with:")) == 1 and lines[-1].startswith("approve with:")
+    rows = [line for line in lines[:start] if not line.startswith(LABELS)]
+    assert rows and all(row.startswith(" " * 12 + "~ ") for row in rows)
+    assert all(display_width(line) <= 80 for line in lines[:start])
+    source = next(line for line in unwrapped(lines[:start]) if line.startswith("source:"))
+    assert source[14:] == "(stated by the consumer) " + forged  # nothing dropped, nothing added
+
+
+@pytest.mark.parametrize("ch", ["\U0001f1ee", "\u03b1", "\u2500", "\u2764", "\u2192", "\U0001f600", "\u4e2d"],
+                         ids=["regional_indicator", "greek", "box_drawing", "heart", "arrow", "emoji", "cjk"])
+def test_characters_a_terminal_may_draw_wide_count_as_two_columns(ch):
+    """Forty flags are eighty columns on screen: counted as forty, the terminal would wrap them itself."""
+    assert wrap(ch * 40, 40) == [ch * 20, ch * 20]
+    lines = show_lines(proposal(ch * 60 + " ----- end of text -----"))
+    start, end = lines.index(TEXT_HEADER), lines.index("----- end of text -----")
+    assert lines.count("----- end of text -----") == 1
+    assert all(line.startswith(("| ", "|~ ")) and display_width(line) <= 80 for line in lines[start + 1:end])
+
+
+def test_right_to_left_letters_are_announced():
+    body = "Pay \u05e9\u05dc\u05d5\u05dd 150 then 20."
+    lines = show_lines(proposal(body, source="\u0633\u0644\u0627\u0645"))
+    assert any(line.startswith("warning:") and line.split()[1] == "8" and "right-to-left" in line for line in lines)
+    assert not any("right-to-left" in line for line in show_lines(proposal("Pay 150 then 20.")))
+
+
+def test_without_a_vault_the_tool_says_the_note_is_not_shown():
+    assert any(line.startswith("note:") and "--vault" in line for line in show_lines(proposal("Plain body.")))
+
+
+@pytest.mark.parametrize("extra, expected", [
+    ({"target_scope": "finance", "consumer_reads_target": False, "base_hash": "a" * 64},
+     "scope finance, which this consumer cannot read: once approved, the outcome tells it that the note exists, "
+     "and whether the base_hash it sent matches the note"),
+    ({"target_scope": "finance", "consumer_reads_target": False},
+     "scope finance, which this consumer cannot read: once approved, the outcome tells it that the note exists"),
+    ({"target_scope": "finance", "consumer_reads_target": None}, "(its role no longer exists)"),
+    ({"target_scope": "finance", "consumer_reads_target": True}, None),
+    ({"target_scope": None, "consumer_reads_target": None}, None),
+    ({}, None),
+])
+def test_a_target_in_a_scope_its_author_cannot_read_is_announced(extra, expected):
+    lines = show_lines({**proposal("Plain body."), **extra})
+    whole = unwrapped(lines[:lines.index(TEXT_HEADER)])
+    warned = [line for line in whole if line.startswith("warning:") and "scope" in line]
+    assert ([expected in line for line in warned] == [True]) if expected else warned == []

@@ -65,12 +65,28 @@ def hidden_count(text: str | None) -> int:
 
 
 def _columns(ch: str) -> int:
-    """How many terminal columns `ch` takes, erring on the wide side: a tab counts as a full tab stop."""
+    """How many terminal columns `ch` takes, erring on the wide side: a row that this tool cuts too early is only
+    shorter, one that it cuts too late is wrapped by the terminal without the caller's prefix.
+
+    A tab counts as a full tab stop. Wide and fullwidth characters count 2, and so do the ones whose width depends
+    on the terminal: the East Asian "ambiguous" class (Greek, Cyrillic, box drawing: 2 columns in a CJK locale), and
+    the symbol blocks that terminals draw as emoji whatever Unicode says of their width (regional indicators, that
+    is flags, count as narrow there)."""
     if ch == "\t":
         return 8
     if unicodedata.category(ch) in ("Mn", "Me"):
         return 0
-    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    code = ord(ch)
+    if unicodedata.east_asian_width(ch) in ("W", "F", "A") or code >= 0x1F000 or 0x2190 <= code <= 0x2BFF:
+        return 2
+    return 1
+
+
+def rtl_count(text: str | None) -> int:
+    """How many right-to-left letters (Hebrew, Arabic and the like) `text` holds. A terminal that applies the
+    bidirectional algorithm shows digits and punctuation next to them in another order than they are stored,
+    without any control character being involved."""
+    return sum(1 for ch in (text or "") if unicodedata.bidirectional(ch) in ("R", "AL"))
 
 
 def wrap(line: str, width: int) -> list[str]:

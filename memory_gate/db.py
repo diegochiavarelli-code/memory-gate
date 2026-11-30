@@ -83,6 +83,30 @@ class InvalidInput(GateError):
     public = "the database rejected the input as invalid (check target_path, text length and base_hash)"
 
 
+# What makes a login more than a consumer, asked as the consumer itself. Roles are matched by oid, so a group that
+# does not exist in this cluster (an older PostgreSQL, a schema without the pending summary) is simply not found.
+_VET = """
+    SELECT r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolreplication OR g.names IS NOT NULL OR o.owns
+               AS privileged,
+           CASE WHEN r.rolsuper THEN 'superuser'
+                WHEN r.rolbypassrls THEN 'bypassrls'
+                WHEN r.rolcreaterole THEN 'createrole'
+                WHEN r.rolreplication THEN 'replication'
+                WHEN o.owns THEN 'owner of schema mg'
+                ELSE 'member of ' || g.names END AS why
+      FROM pg_catalog.pg_roles r,
+           LATERAL (SELECT string_agg(x.rolname::text, ', ' ORDER BY x.rolname) AS names
+                      FROM pg_catalog.pg_roles x
+                     WHERE x.rolname IN ('mg_sync', 'mg_approver', 'mg_writer', 'pg_read_all_data',
+                                         'pg_write_all_data')
+                       AND pg_catalog.pg_has_role(r.oid, x.oid, 'MEMBER')) g,
+           LATERAL (SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
+                                    WHERE n.nspname = 'mg'
+                                      AND pg_catalog.pg_has_role(r.oid, n.nspowner, 'MEMBER')) AS owns) o
+     WHERE r.rolname = session_user
+"""
+
+
 class Misconfigured(GateError):
     kind = "privileged_role"
     public = "this consumer is misconfigured on the server; contact the operator"
@@ -139,7 +163,6 @@ class Database:
         self._config = config
         self._slots = threading.BoundedSemaphore(config.max_concurrent_db)
         self._wait = config.db_wait_seconds
-        self._vetted: set[str] = set()
 
     def _options(self, dsn: str, readonly: bool) -> str:
         """Session options: whatever the operator put in the DSN, then ours. Ours come last, so they win."""
@@ -150,15 +173,21 @@ class Database:
         return f"{theirs} {ours}".strip()
 
     def _vet(self, cur: Any, consumer: str) -> None:
-        """Refuse a consumer whose DSN logs in as a superuser. Postgres treats a superuser as a member of every
-        role, so it would read every scope: the scoping would silently not apply. Checked on each consumer's
-        first calls, until one passes."""
-        cur.execute("SELECT r.rolsuper AS privileged FROM pg_catalog.pg_roles r WHERE r.rolname = session_user")
+        """Refuse a consumer whose DSN logs in as more than a consumer. Postgres treats a superuser as a member of
+        every role, so it would read every scope: the scoping would silently not apply. The same goes, one way or
+        another, for BYPASSRLS, CREATEROLE and REPLICATION, for the predefined roles that read or write every table,
+        for the owner of schema mg, and for the roles of the sync, the approver and the writer, whose logins are
+        not consumers.
+
+        Checked on every connection, which is every call: a role that an operator promotes while the server runs
+        is refused at its next call, not at the next restart."""
+        cur.execute(_VET)
         row = cur.fetchone()
         if row is None or row["privileged"]:
-            log.error("consumer=%s connects with a superuser database role: refused", consumer)
+            # The reason is a fixed word from the query: an attribute, a group name of the schema, or "owner".
+            log.error("consumer=%s connects with a database role that is more than a consumer (%s): refused",
+                      consumer, (row or {}).get("why") or "superuser")
             raise Misconfigured()
-        self._vetted.add(consumer)
 
     @contextmanager
     def _slot(self) -> Iterator[None]:
@@ -185,8 +214,7 @@ class Database:
             try:
                 conn.set_session(readonly=readonly, autocommit=False)
                 with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                    if consumer not in self._vetted:
-                        self._vet(cur, consumer)
+                    self._vet(cur, consumer)
                     yield cur
                 conn.commit()
             except psycopg2.Error as exc:

@@ -45,7 +45,8 @@ Checks, each one a failure with a reason code (the reason is visible to the appr
     io_error                  the file system refused (the errno name is in the reason)
 
 Writes are atomic: a hidden temporary file in the same folder, fsync, then rename over the note (an existing note
-keeps its mode; a new note gets 0644 and is linked into place without overwriting anything). The note is re-read
+keeps its mode; a new note takes the permissions of its folder, without the execute bits, and is linked into place
+without overwriting anything). The note is re-read
 right before the rename, and if it changed in the meantime the write is retried (no base_hash) or fails stale_base.
 Writers on the same vault and machine are serialised with flock on the vault folder.
 
@@ -104,8 +105,13 @@ MAX_NOTE_BYTES = 16 * 1_048_576
 GIT_NAME = "Memory Gate writer"
 GIT_EMAIL = "writer@memory-gate.invalid"
 UNKNOWN_CONSUMER = "unknown consumer"
-NEW_NOTE_MODE = 0o644
-FOLDER_MODE = 0o755
+
+
+def _folder_mode(dir_fd: int) -> int:
+    """The permission bits of the folder a new entry is created in. A new folder gets the same, a new note the same
+    without the execute bits: what the writer creates is as private as the place it is created in (a fixed 0644
+    made a note readable by every local user inside a vault that was not)."""
+    return stat.S_IMODE(os.fstat(dir_fd).st_mode) & 0o777
 ATTEMPTS = 3  # re-reads when a note without base_hash changes while it is being written
 
 # Lost claims: another writer took the item, or the approver changed it, between the queue read and the claim.
@@ -222,6 +228,13 @@ def find_block(text: str, proposal_id: int, body: str) -> bool | None:
                 return True
         start = text.find(opening, start + 1)
     return False if seen else None
+
+
+def is_block(text: str, proposal_id: int, body: str) -> bool:
+    """True when `text` is exactly the block of this proposal, from its opening marker to the newline after the
+    closing one, and nothing else."""
+    opening = f"<!-- {MARKER}{proposal_id} -->\n"
+    return text.startswith(opening) and text.count(opening) == 1 and ends_with_block(text, proposal_id, body)
 
 
 def ends_with_block(text: str, proposal_id: int, body: str) -> bool:
@@ -522,6 +535,11 @@ class Git:
         out = self.run("log", "-1", "--format=%H", "--", rel, check=False).stdout.decode().strip()
         return out or None
 
+    def head_bytes(self, rel: str) -> bytes | None:
+        """The note as of the last commit, or None when it is not in it (a new note, or a repository without one)."""
+        proc = self.run("show", f"HEAD:./{rel}", check=False)
+        return proc.stdout if proc.returncode == 0 else None
+
     def commit_that_added(self, rel: str, text: str) -> str | None:
         """The newest commit that changed how often `text` occurs in the note: for a block's opening marker, the
         commit that wrote the block."""
@@ -673,6 +691,18 @@ class Vault:
         if self.git is None:
             return f"sha256:{sha256_hex(data)}"
         if self.git.dirty(loc.rel):
+            # The write happened and its commit did not. Committed here only when the block is all that separates
+            # the note from its last commit: anything else in the difference is someone's uncommitted edit, which
+            # is not this proposal's to commit under its name.
+            committed = self.git.head_bytes(loc.rel)
+            try:
+                text = data.decode("utf-8")
+                before = "" if committed is None else committed.decode("utf-8")
+            except UnicodeDecodeError:
+                raise Refused("target_uncommitted") from None
+            added = text[len(before):].lstrip("\n") if text.startswith(before) else ""
+            if not is_block(added, item.proposal_id, item.body):
+                raise Refused("target_uncommitted")
             try:
                 return self.git.commit(loc.rel, commit_message(item))
             except (GitError, OSError, subprocess.SubprocessError):
@@ -690,7 +720,7 @@ class Vault:
         created: list[tuple[int, str]] = []
         for name in loc.missing:
             try:
-                os.mkdir(name, FOLDER_MODE, dir_fd=loc.dir_fd)
+                os.mkdir(name, _folder_mode(loc.dir_fd), dir_fd=loc.dir_fd)
                 created.append((os.dup(loc.dir_fd), name))
             except FileExistsError:
                 # Created meanwhile by someone else: fine when it is spelled like this, checked like any folder
@@ -714,7 +744,7 @@ class Vault:
         _close_folders. On failure they are removed and closed here."""
         created = self._make_folders(loc) if loc.missing else []
         try:
-            mode = NEW_NOTE_MODE if old is None else stat.S_IMODE(loc.stat.st_mode)
+            mode = (_folder_mode(loc.dir_fd) & 0o666) | 0o600 if old is None else stat.S_IMODE(loc.stat.st_mode)
             tmp: str | None = f".mg-{secrets.token_hex(6)}.tmp"  # hidden: the sync never copies it
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=loc.dir_fd)
             try:

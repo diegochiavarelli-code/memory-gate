@@ -280,6 +280,12 @@ def test_superuser_role_is_refused_every_time(monkeypatch):
     assert fake.open == 0
     fake.superuser = False
     assert database.search("alice", "tomato") == []
+    # Promoted while the server runs: refused at the very next call, not only at the first one.
+    fake.superuser = True
+    with pytest.raises(Misconfigured, match="misconfigured"):
+        database.search("alice", "tomato")
+    fake.superuser = False
+    assert database.search("alice", "tomato") == []
 
 
 @pytest.mark.anyio

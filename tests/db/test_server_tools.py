@@ -9,6 +9,7 @@ import secrets
 
 import anyio
 import psycopg2.extensions
+import psycopg2.sql
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -254,6 +255,46 @@ def test_log_lines_hold_only_metadata(gate, caplog):
     assert "tool=fetch outcome=not_found" in lines[1]
     assert "tool=propose outcome=ok" in lines[2] and "results=1" in lines[2]
     assert "tool=propose outcome=rejected:validation" in lines[3]
+
+
+MISCONFIGURED = "this consumer is misconfigured on the server; contact the operator"
+
+
+@pytest.mark.parametrize("group", ["mg_writer", "mg_approver", "mg_sync"])
+def test_a_consumer_given_a_tool_role_while_the_server_runs_is_refused_at_its_next_call(gate, group, caplog):
+    """The check runs on every connection: a role promoted after its first call is not served until a restart."""
+    role = psycopg2.sql.Identifier(gate.db.role("gate_alice"))
+    assert gate.call("alice", "search", {"query": "budget"})["results"] is not None
+    gate.db.run("admin", psycopg2.sql.SQL("GRANT {} TO {}").format(psycopg2.sql.Identifier(group), role))
+    try:
+        with caplog.at_level(logging.ERROR, logger="memory_gate"):
+            assert gate.error("alice", "search", {"query": "budget"}) == MISCONFIGURED
+            assert gate.error("alice", "propose", {"text": "x", "target_path": "Projects/plan.md"}) == MISCONFIGURED
+        assert f"member of {group}" in caplog.text and gate.db.role("gate_alice") not in caplog.text
+        assert gate.call("bob", "search", {"query": "budget"})["results"] is not None  # the others are served
+    finally:
+        gate.db.run("admin", psycopg2.sql.SQL("REVOKE {} FROM {}").format(psycopg2.sql.Identifier(group), role))
+    assert gate.call("alice", "search", {"query": "budget"})["results"] is not None
+
+
+@pytest.mark.parametrize("change, undo, why", [
+    ("ALTER ROLE {} BYPASSRLS", "ALTER ROLE {} NOBYPASSRLS", "bypassrls"),
+    ("ALTER ROLE {} CREATEROLE", "ALTER ROLE {} NOCREATEROLE", "createrole"),
+    ("GRANT pg_read_all_data TO {}", "REVOKE pg_read_all_data FROM {}", "member of pg_read_all_data"),
+    ("GRANT pg_write_all_data TO {}", "REVOKE pg_write_all_data FROM {}", "member of pg_write_all_data"),
+])
+def test_a_consumer_role_with_more_than_a_consumer_needs_is_refused(gate, change, undo, why, caplog):
+    if not gate.db.one("admin", "SELECT rolsuper FROM pg_roles WHERE rolname = session_user"):
+        pytest.skip("the test administrator is not a superuser")
+    role = psycopg2.sql.Identifier(gate.db.role("gate_bob"))
+    gate.db.run("admin", psycopg2.sql.SQL(change).format(role))
+    try:
+        with caplog.at_level(logging.ERROR, logger="memory_gate"):
+            assert gate.error("bob", "recent") == MISCONFIGURED
+        assert why in caplog.text
+    finally:
+        gate.db.run("admin", psycopg2.sql.SQL(undo).format(role))
+    assert gate.call("bob", "recent")["notes"] is not None
 
 
 def test_consumer_on_a_superuser_role_is_refused(gate):

@@ -221,10 +221,12 @@ def build_mcp(
     @server.tool(
         name="propose",
         description=(
-            "Propose a change to the vault. Nothing is written now: a person reviews the proposal and only approved "
-            "proposals are applied. Use it only when the user asks. `text` is the content to add or change "
-            "(1-20000 characters, never passwords, keys or card numbers); `target_path` is the note path relative "
-            "to the vault root (for example 'Projects/plan.md'); `source` says where the information comes from; "
+            "Propose an addition to the vault. Nothing is written now: a person reviews the proposal and only "
+            "approved proposals are applied. Use it only when the user asks. `text` is the text to add (1-20000 "
+            "characters, never passwords, keys or card numbers): it is appended to the end of the note as a new "
+            "block, or becomes a new note; a proposal cannot edit or remove what a note already says. "
+            "`target_path` is the note path relative to the vault root, ending in .md (for example "
+            "'Projects/plan.md'); `source` says where the information comes from; "
             "`idempotency_key` makes retries safe (the same key returns the first proposal); `base_hash` is the "
             "content_hash of the target note you based the change on. Returns the proposal id and its state."
         ),

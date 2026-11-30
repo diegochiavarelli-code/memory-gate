@@ -149,7 +149,9 @@ Writes are append-only. The approved text goes at the end of the target note, af
     <the approved text, exactly as approved>
     <!-- /memory-gate:proposal=12 -->
 
-- A missing note is created with just the block (mode 0644), and its folders inside the vault.
+- A missing note is created with just the block, and its folders inside the vault. A new folder takes the
+  permissions of the folder it is created in, a new note the same without the execute bits: what the writer creates
+  is as private as the place it is created in.
 - Existing text is never changed or removed.
 - The consumer's name in the header line is one neutralised line.
 - A text containing `memory-gate:proposal=`, or the heading `Added via Memory Gate (`, is refused, by the server

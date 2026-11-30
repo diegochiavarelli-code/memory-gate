@@ -512,3 +512,36 @@ def test_one_writer_run_at_a_time_holds_the_vault(vault):
     finally:
         first.close()
         second.close()
+
+
+# ------------------------------------------------------------- what the writer creates is as private as its place
+
+
+@pytest.mark.parametrize("folder_mode, note_mode", [(0o755, 0o644), (0o750, 0o640), (0o700, 0o600), (0o770, 0o660)])
+def test_a_new_note_and_its_folders_take_the_permissions_of_the_place(vault, folder_mode, note_mode):
+    old_umask = os.umask(0)
+    try:
+        (vault / "Projects").chmod(folder_mode)
+        v = Vault(vault)
+        try:
+            v.apply(item(target="Projects/Sub/Deeper/new.md"), WHEN)
+            v.apply(item(target="Projects/flat.md", pid=8), WHEN)
+        finally:
+            v.close()
+    finally:
+        os.umask(old_umask)
+    mode = lambda p: (vault / p).stat().st_mode & 0o777  # noqa: E731
+    assert mode("Projects/Sub") == mode("Projects/Sub/Deeper") == folder_mode
+    assert mode("Projects/Sub/Deeper/new.md") == mode("Projects/flat.md") == note_mode
+
+
+def test_an_existing_note_keeps_its_own_mode_whatever_its_folder_has(vault):
+    path = vault / "Projects/plan.md"
+    path.chmod(0o600)
+    (vault / "Projects").chmod(0o755)
+    v = Vault(vault)
+    try:
+        v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert path.stat().st_mode & 0o777 == 0o600

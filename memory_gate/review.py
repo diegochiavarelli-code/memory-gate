@@ -43,7 +43,7 @@ import psycopg2
 import psycopg2.extras
 
 from .roles import RoleRefused, connect, db_error, vet_role
-from .terminal import first_line, hidden_count, neutralise, wrap
+from .terminal import first_line, hidden_count, neutralise, rtl_count, wrap
 from .writer import MARKER, contains_marker, inspect
 
 log = logging.getLogger("memory_gate.review")
@@ -124,6 +124,14 @@ class Reviewer:
         self.out(f"{len(rows)} pending; read one with: show ID, then approve/reject ID --revision REV")
         return EXIT_OK
 
+    def _row(self, label: str, value: str, width: int) -> None:
+        """One labelled line of `show`, cut by this tool into rows that fit the terminal: the first under its label,
+        the others under a continuation mark. Nothing a consumer wrote can then start a row at the left margin."""
+        first, *more = wrap(value, width - 14)
+        self.out(f"{label + ':':<13} {first}")
+        for rest in more:
+            self.out(f"{'':<12}~ {rest}")
+
     def show(self, pid: int, vault: Path | None = None) -> int:
         row = self._pending(pid)
         state = "pending"
@@ -151,25 +159,45 @@ class Reviewer:
             ("failure", _cell(row["failure_reason"]) if row.get("failure_reason") else None),
             ("length", f"{len(body)} characters, {body.count(chr(10)) + 1} line(s)"),
         ]
+        # Every field is cut by this tool, like the text below: `source` and `target_path` come from the consumer,
+        # and one of them padded with spaces up to the terminal's width would otherwise put what follows at the
+        # left margin, where it reads as a line of this tool (another field, or an "approve with:" line).
+        width = min(max(shutil.get_terminal_size((80, 24)).columns, 40), 200)
         for label, value in fields:
             if value is not None:
-                self.out(f"{label + ':':<13} {value}")
+                self._row(label, value, width)
+        scope, reads = row.get("target_scope"), row.get("consumer_reads_target")
+        if scope is not None and reads is not True:
+            self._row("warning", (
+                f"the target note is in scope {_cell(scope)}, which this consumer cannot read"
+                + ("" if reads is False else " (its role no longer exists)")
+                + ": once approved, the outcome tells it that the note exists"
+                + (", and whether the base_hash it sent matches the note" if row.get("base_hash") else "")), width)
         hidden = hidden_count(body)
         if hidden:
-            self.out(f"{'warning:':<13} the text contains {hidden} invisible or control character(s), shown below as "
-                     "escapes such as \\u200b or \\U000e0041: a person does not see them, a language model does")
+            self._row("warning", (
+                f"the text contains {hidden} invisible or control character(s), shown below as escapes such as "
+                "\\u200b or \\U000e0041: a person does not see them, a language model does"), width)
         if contains_marker(body):
-            self.out(f"{'warning:':<13} the text contains the reserved marker '{MARKER}' or the heading of a "
-                     "writer's block: the writer will refuse it")
+            self._row("warning", (f"the text contains the reserved marker '{MARKER}' or the heading of a writer's "
+                                  "block: the writer will refuse it"), width)
+        rtl = rtl_count(body) + rtl_count(row.get("target_path")) + rtl_count(row.get("source"))
+        if rtl:
+            self._row("warning", (
+                f"{rtl} right-to-left letter(s) (Hebrew, Arabic ...): a terminal may show the digits and "
+                "punctuation next to them in another order than they are stored"), width)
         if "<!--" in body or "-->" in body:
-            self.out(f"{'warning:':<13} the text contains an HTML comment: it is hidden when the note is rendered, "
-                     "and an assistant reading the note still sees it")
+            self._row("warning", ("the text contains an HTML comment: it is hidden when the note is rendered, and "
+                                  "an assistant reading the note still sees it"), width)
         if vault is not None:
-            self.out(f"{'vault:':<13} {self._vault_check(vault, row)}")
+            self._row("vault", self._vault_check(vault, row), width)
+        else:
+            self._row("note", ("the note itself is not shown and not compared: add --vault DIR to see whether it "
+                               "exists and whether base_hash matches it"), width)
         # Every row printed here carries a prefix. A line longer than the terminal is cut by this tool, not left
         # to the terminal to wrap: its further rows would start at the margin and could imitate the lines around
         # the text (a body padded with spaces up to the width, then "----- end of text -----").
-        width = min(max(shutil.get_terminal_size((80, 24)).columns, 40), 200) - 3
+        width -= 3
         self.out("----- text (each line starts with '| '; a long line continues on rows starting with '|~') -----")
         for line in neutralise(body).split("\n"):
             first, *more = wrap(line, width)
@@ -259,8 +287,17 @@ class Reviewer:
 
     def decide(self, pid: int, revision: int, decision: str) -> int:
         verb = "approve" if decision == "approved" else "reject"
+        before = self._unwritten(pid) if decision == "rejected" else None  # None: it was pending
         new = self._change(verb, pid, revision, "SELECT mg.decide(%s, %s, %s)", (pid, decision, revision))
-        after = "it is queued for the writer" if decision == "approved" else "it will not be written"
+        if decision == "approved":
+            after = "it is queued for the writer"
+        elif before is not None and before.get("execution") == "failed":
+            # A claim released while the writer was still at work ends as "failed", and the block may be in the
+            # note all the same (a rejection changes the record, not the vault).
+            after = ("the writer will not try it again. If the failure was a released claim, the block may already "
+                     "be in the note: look at the note before relying on this")
+        else:
+            after = "it will not be written"
         self.out(f"proposal {pid} {decision} (revision now {new}): {after}")
         return EXIT_OK
 
