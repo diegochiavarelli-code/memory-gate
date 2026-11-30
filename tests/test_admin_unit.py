@@ -172,9 +172,11 @@ def test_the_path_is_checked_before_anything_is_changed(tmp_path, monkeypatch):
     (tmp_path / "dangling.env").symlink_to(tmp_path / "nowhere")
     locked = tmp_path / "locked"
     locked.mkdir(mode=0o500)
-    for path, message in ((Path("old.env"), "already exists"), (Path("dangling.env"), "already exists"),
-                          (Path("missing/x.env"), "missing or not writable"),
-                          (locked / "x.env", "missing or not writable")):
+    cases = [(Path("old.env"), "already exists"), (Path("dangling.env"), "already exists"),
+             (Path("missing/x.env"), "missing or not writable")]
+    if os.geteuid() != 0:  # root may write into a folder of mode 500: nothing to refuse there
+        cases.append((locked / "x.env", "missing or not writable"))
+    for path, message in cases:
         with pytest.raises(admin.AdminRefused) as info:
             admin.check_env_path(path)
         assert message in str(info.value)
