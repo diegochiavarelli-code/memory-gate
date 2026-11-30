@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16", "17"]  # 16 is the declared minimum
+    services:
+      # Throwaway server for tests/db, destroyed with the job. Its password is not a secret: the port is reachable
+      # only from this runner. (The env context is not available in services, hence the literal.)
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: mg_ci_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      MG_TEST_ADMIN_DSN: postgresql://postgres:mg_ci_only@localhost:5432/postgres
+      MG_TEST_REQUIRE_DB: "1"
+      # tests/kit/test_backup_restore.py runs mg_backup.sh (client tools from a postgres image, on the runner's
+      # network) and restores into throwaway containers. Docker is part of the runner; with this set, a runner
+      # without it fails instead of skipping. Remove the line to make those tests opt-in again.
+      MG_TEST_REQUIRE_DOCKER: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run pytest -q
+      - run: uv run python scripts/check_personal_data.py
+      # The kit: the two guards carry the same shell parser, and the shell scripts must stay shellcheck-clean.
+      - run: uv run python scripts/sync_guard_shared.py --check
+      - run: >-
+          shellcheck -s sh kit/backup/mg_backup.sh kit/backup/mg_restore_test.sh demo/setup.sh
+          demo/init/init.sh demo/init/vault-init.sh
+
+  secrets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

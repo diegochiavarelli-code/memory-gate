@@ -1,0 +1,8 @@
+# Scope mapping used by memory-gate-sync for the demo vault.
+# Every note gets the scope of the longest matching prefix (case-insensitive), or `default`.
+# Every scope named here must already exist in mg.scopes, otherwise the sync refuses to run.
+default = "public"
+
+[[rule]]
+prefix = "Finance/"
+scope = "finance"

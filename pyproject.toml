@@ -1,0 +1,45 @@
+[project]
+name = "memory-gate"
+version = "0.1.0.dev0"
+description = "One authoritative vault. Many assistants. Scoped reads. Human-approved writes."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.12"
+dependencies = [
+    "anyio>=4",
+    "mcp>=2.3,<3",
+    "mcp-types>=2.3,<3",
+    "psycopg2-binary>=2.9",
+    "pydantic>=2",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+memory-gate = "memory_gate.server:main"
+memory-gate-sync = "memory_gate.sync:cli"
+memory-gate-review = "memory_gate.review:cli"
+memory-gate-writer = "memory_gate.writer:cli"
+memory-gate-verify = "memory_gate.verify:cli"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "httpx>=0.27",
+    "hypothesis>=6.100",
+]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["memory_gate*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# tests/hostile.py (the shared corpus of hostile inputs) is imported as `hostile` from every test folder.
+pythonpath = ["tests"]
+markers = [
+    "docker: runs real containers (tests/kit/test_backup_restore.py); skipped without Docker, a failure with MG_TEST_REQUIRE_DOCKER=1",
+]

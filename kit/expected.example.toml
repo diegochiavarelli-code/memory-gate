@@ -1,0 +1,28 @@
+# expected.example.toml: the consumers of MEMORY_POLICY.example.md, section 1, for memory-gate-verify
+# (format: docs/verify.md). Keep it identical to that table, and run after every change:
+#
+#     MG_VERIFY_ADMIN_DSN=... MG_VERIFY_EXPECTED=expected.toml memory-gate-verify --strict
+#
+# --strict also fails on a login role that holds an mg_* role and is not named here: a consumer that exists in the
+# database but not in the written policy.
+
+[roles]
+sync = "vault_sync"
+approver = "vault_approver"
+writer = "vault_writer"
+
+[consumers.alice]
+role = "alice"
+scopes = ["public", "finance"]
+propose = true
+
+[consumers.bob]
+role = "bob"
+scopes = ["public"]
+propose = true
+
+# carol reads and never proposes. No consumer is given the scope `quarantine`.
+[consumers.carol]
+role = "carol"
+scopes = ["public"]
+propose = false

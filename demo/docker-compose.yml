@@ -1,0 +1,201 @@
+# Memory Gate demo: one vault, two assistants with different scopes, one approver, one writer.
+#
+#   demo/setup.sh                                                          # once: writes demo/.env (mode 600)
+#   docker compose -f demo/docker-compose.yml --env-file demo/.env up -d --build
+#   python3 demo/try.py                                                    # reads, scopes, proposals
+#   python3 demo/loop.py                                                   # propose -> approve -> write -> sync
+#   docker compose -f demo/docker-compose.yml --env-file demo/.env --profile tools down -v --rmi local
+#
+# The review tool and the writer are one-shot tools in the `tools` profile, for example:
+#   docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm review list
+#   docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm review approve 1 --revision 1
+#   docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm writer
+#   docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm sync
+#   docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm verify        # the wall verifier
+#   mkdir -p demo/backups && docker compose -f demo/docker-compose.yml --env-file demo/.env \
+#     run --rm --user "$(id -u):$(id -g)" backup                                          # kit/backup/README.md
+#
+# No secret is written here: every password and token comes from demo/.env. Postgres is not published on the host;
+# the server listens on 127.0.0.1 only. The vault the writer changes is a copy of demo/vault in the named volume
+# `vault`, never the folder in the repository.
+name: mgdemo
+
+# Images are built from the repository Dockerfile (no `image:` name, so that `down --rmi local` removes them). The
+# tools target adds git for the writer.
+x-image: &image
+  build:
+    context: ..
+    dockerfile: Dockerfile
+x-tools-image: &tools-image
+  build:
+    context: ..
+    dockerfile: Dockerfile
+    target: tools
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: ${MG_DEMO_PG_ADMIN_PASSWORD:?run demo/setup.sh first}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Over TCP: during the first initialisation Postgres listens on its socket only, so this turns healthy once the
+    # real server is up.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Applies schema/001-003, registers the scopes and creates the LOGIN roles. Runs once per `up` and exits.
+  init:
+    image: postgres:17-alpine
+    entrypoint: ["/bin/sh", "/init/init.sh"]
+    environment:
+      POSTGRES_PASSWORD: ${MG_DEMO_PG_ADMIN_PASSWORD:?run demo/setup.sh first}
+      MG_DEMO_SYNC_PASSWORD: ${MG_DEMO_SYNC_PASSWORD:?run demo/setup.sh first}
+      MG_DEMO_ALICE_PASSWORD: ${MG_DEMO_ALICE_PASSWORD:?run demo/setup.sh first}
+      MG_DEMO_BOB_PASSWORD: ${MG_DEMO_BOB_PASSWORD:?run demo/setup.sh first}
+      MG_DEMO_APPROVER_PASSWORD: ${MG_DEMO_APPROVER_PASSWORD:?run demo/setup.sh first}
+      MG_DEMO_WRITER_PASSWORD: ${MG_DEMO_WRITER_PASSWORD:?run demo/setup.sh first}
+    volumes:
+      - ./init:/init:ro
+      - ../schema:/schema:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  # Copies demo/vault into the `vault` volume and makes it a git work tree, the first time only. Runs as root to
+  # hand the copy to the app user; it reads demo/vault read-only.
+  vault-init:
+    <<: *tools-image
+    user: "0"
+    entrypoint: ["/bin/sh", "/init/vault-init.sh"]
+    healthcheck:
+      disable: true
+    volumes:
+      - ./init:/init:ro
+      - ./vault:/seed:ro
+      - vault:/vault
+    restart: "no"
+
+  # Copies the vault copy into the database as role demo_sync (member of mg_sync only). Runs on every `up` and
+  # exits; run it again with `run --rm sync` after a write.
+  sync:
+    <<: *image
+    command: ["memory-gate-sync"]
+    environment:
+      MG_SYNC_DSN: postgresql://demo_sync:${MG_DEMO_SYNC_PASSWORD:?run demo/setup.sh first}@db:5432/memorygate
+      MG_VAULT_DIR: /vault
+      MG_SCOPES_FILE: /config/scopes.toml
+    healthcheck:
+      disable: true
+    volumes:
+      - vault:/vault:ro
+      - ./scopes.toml:/config/scopes.toml:ro
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      vault-init:
+        condition: service_completed_successfully
+    restart: "no"
+
+  # The MCP server. Each consumer has its own bearer token and its own database role.
+  server:
+    <<: *image
+    environment:
+      MG_CONSUMER_ALICE_TOKEN: ${MG_DEMO_ALICE_TOKEN:?run demo/setup.sh first}
+      MG_CONSUMER_ALICE_DSN: postgresql://alice:${MG_DEMO_ALICE_PASSWORD:?run demo/setup.sh first}@db:5432/memorygate
+      MG_CONSUMER_BOB_TOKEN: ${MG_DEMO_BOB_TOKEN:?run demo/setup.sh first}
+      MG_CONSUMER_BOB_DSN: postgresql://bob:${MG_DEMO_BOB_PASSWORD:?run demo/setup.sh first}@db:5432/memorygate
+    ports:
+      - "127.0.0.1:${MG_DEMO_PORT:-8000}:8000"
+    depends_on:
+      sync:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # The person who approves: memory-gate-review as demo_approver (member of mg_approver only). Reads the vault
+  # copy for `show ID --vault /vault`.
+  review:
+    <<: *tools-image
+    profiles: ["tools"]
+    entrypoint: ["memory-gate-review"]
+    command: ["list"]
+    environment:
+      MG_APPROVER_DSN: postgresql://demo_approver:${MG_DEMO_APPROVER_PASSWORD:?run demo/setup.sh first}@db:5432/memorygate
+    healthcheck:
+      disable: true
+    volumes:
+      - vault:/vault:ro
+    depends_on:
+      init:
+        condition: service_completed_successfully
+
+  # The one writer: memory-gate-writer as demo_writer (member of mg_writer only), on the vault copy. The copy is a
+  # git work tree, so every write is a commit of that one note.
+  writer:
+    <<: *tools-image
+    profiles: ["tools"]
+    entrypoint: ["memory-gate-writer"]
+    command: []
+    environment:
+      MG_WRITER_DSN: postgresql://demo_writer:${MG_DEMO_WRITER_PASSWORD:?run demo/setup.sh first}@db:5432/memorygate
+      MG_VAULT_DIR: /vault
+    healthcheck:
+      disable: true
+    volumes:
+      - vault:/vault
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      vault-init:
+        condition: service_completed_successfully
+
+  # The wall verifier: read-only checks of the catalog, the privileges and the memberships against
+  # demo/expected.toml, plus live probes as alice and bob. Exit 0 only when every check passes.
+  verify:
+    <<: *image
+    profiles: ["tools"]
+    entrypoint: ["memory-gate-verify"]
+    command: []
+    environment:
+      MG_VERIFY_ADMIN_DSN: postgresql://postgres:${MG_DEMO_PG_ADMIN_PASSWORD:?run demo/setup.sh first}@db:5432/memorygate
+      MG_VERIFY_EXPECTED: /config/expected.toml
+      MG_CONSUMER_ALICE_DSN: postgresql://alice:${MG_DEMO_ALICE_PASSWORD:?run demo/setup.sh first}@db:5432/memorygate
+      MG_CONSUMER_BOB_DSN: postgresql://bob:${MG_DEMO_BOB_PASSWORD:?run demo/setup.sh first}@db:5432/memorygate
+    healthcheck:
+      disable: true
+    volumes:
+      - ./expected.toml:/config/expected.toml:ro
+    # Only the database, never `init`: init re-applies the schema, which resets the privileges of the project
+    # roles, and a verifier must look at the database as it is, not as it was just repaired.
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # A backup of the demo database with kit/backup/mg_backup.sh, using the client tools of the postgres image
+  # (--no-docker: the script itself already runs in a container). It writes demo/backups/mg-backup-<time>/ on the
+  # host; prove it afterwards with kit/backup/mg_restore_test.sh (see kit/backup/README.md). Run it with
+  # `--user "$(id -u):$(id -g)"` so that the files belong to you, and create demo/backups first.
+  backup:
+    image: postgres:17-alpine
+    profiles: ["tools"]
+    entrypoint: ["/bin/sh", "/kit/backup/mg_backup.sh"]
+    command: ["/backups", "--no-docker", "--keep", "5"]
+    environment:
+      PGHOST: db
+      PGUSER: postgres
+      PGDATABASE: memorygate
+      PGPASSWORD: ${MG_DEMO_PG_ADMIN_PASSWORD:?run demo/setup.sh first}
+    volumes:
+      - ../kit/backup:/kit/backup:ro
+      - ./backups:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  vault:

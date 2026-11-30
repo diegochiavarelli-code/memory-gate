@@ -1,0 +1,18 @@
+# What the demo deployment should look like, for memory-gate-verify (format: docs/verify.md).
+# Run: docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm verify
+
+[roles]
+sync = "demo_sync"
+approver = "demo_approver"
+writer = "demo_writer"
+
+# alice reads public and finance, bob reads public only; both may propose.
+[consumers.alice]
+role = "alice"
+scopes = ["public", "finance"]
+propose = true
+
+[consumers.bob]
+role = "bob"
+scopes = ["public"]
+propose = true

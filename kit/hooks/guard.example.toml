@@ -1,0 +1,65 @@
+# Configuration of the two guards in this folder. Copy to guard.toml next to the scripts (or anywhere, and pass
+# `--config PATH` in the hook command, or set MG_GUARD_CONFIG), then edit. Unknown keys are errors.
+#
+# Both scripts read the same file; each one uses `mode` and its own table.
+
+# "enforce" blocks a denied call. "warn" lets it through and prints what would have been blocked on stderr:
+# use it for a few days to see what the guards would stop before you switch them on.
+mode = "enforce"
+
+# ---- guard_vault_writes.py -------------------------------------------------------------------------------------
+[vault]
+# The vault folder(s). Absolute paths, or starting with ~/ . Required: without at least one root this guard blocks
+# every call, because it cannot know what to protect. A symbolic link and the folder it points to are both covered.
+protected_roots = ["~/Vault"]
+
+# Paths under a root that an agent may still write (fnmatch patterns on the full path; `*` also crosses folders).
+# Keep this empty unless you have a scratch folder that the vault's own tools ignore.
+allow_write = []
+# allow_write = ["~/Vault/_scratch/*"]
+
+# Names of other tools of your agent that write files (they must carry the path in `file_path`, `path` or
+# `notebook_path`) or run shell commands (the command line in `command`). Write, Edit, MultiEdit, NotebookEdit
+# and Bash are built in.
+extra_write_tools = []
+extra_shell_tools = []
+
+# ---- guard_secrets.py ------------------------------------------------------------------------------------------
+[secrets]
+# More secret-like files, on top of the built-in list (see the top of guard_secrets.py). Three forms:
+#   "*.kdbx"              a file name pattern, wherever the file is
+#   "config/master.key"   the last components of a path
+#   "private/"            a folder: the folder itself and everything below it, wherever it is
+extra_globs = []
+
+# Exceptions, same three forms. `.env.example`, `.env.sample`, `.env.template`, `.env.dist` and `*.pub` are
+# built in.
+allow_globs = []
+# allow_globs = ["tests/fixtures/*.pem", ".env.ci"]
+
+# Commands that may be given secret-like files because they use them without printing them (a decryption tool, a
+# loader). `ssh -i`, `--env-file`, `--kubeconfig`, `--cert`, `--key` and `source` are built in.
+allow_commands = []
+# allow_commands = ["sops", "dotenv"]
+
+# Block `env`, `printenv`, `export -p`, a bare `set` and similar dumps of the whole environment.
+block_env_dump = true
+
+# More commands that print a stored credential without naming any file, on top of the built-in list (`gh auth
+# token`, `security find-generic-password -w`, `aws configure get aws_secret_access_key`, `kubectl config view
+# --raw`, `git credential fill` ...: CREDENTIAL_COMMANDS in guard_secrets.py). One entry is the command, then the
+# words that follow it, in order (`*` is a wildcard), then the options that must all be present: an entry without
+# options blocks the command whatever its options are.
+extra_credential_commands = []
+# extra_credential_commands = ["op read", "vault kv get", "mytool login --print-token"]
+
+# Exceptions, same form: a command that matches one of these is let through even when it is on the list. The
+# guard cannot follow where the output goes, so `TOKEN=$(gh auth token)` is blocked like a bare `gh auth token`:
+# list here what your workflow needs. ["*"] switches this check off.
+allow_credential_commands = []
+# allow_credential_commands = ["gcloud auth print-access-token"]
+
+# Names of other tools of your agent that return file content (path in `file_path`, `path` or `notebook_path`) or
+# run shell commands. Read, Edit, MultiEdit, NotebookEdit, Grep, Write and Bash are built in.
+extra_read_tools = []
+extra_shell_tools = []

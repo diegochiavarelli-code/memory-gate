@@ -1,0 +1,194 @@
+# Reviewing and writing
+
+A proposal goes through two tools, each with its own LOGIN role. A person approves or rejects it with
+`memory-gate-review`. One writer, `memory-gate-writer`, applies the approved ones to the vault folder.
+
+## The review tool
+
+### Configuration
+
+| Variable | Meaning |
+|---|---|
+| `MG_APPROVER_DSN` | Postgres DSN of a LOGIN role that is a member of `mg_approver` only |
+| `MG_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING` (default), `ERROR` or `CRITICAL` |
+
+A superuser is refused, and so is a role outside `mg_approver`. A role that also holds other `mg_*` roles gets a
+warning.
+
+### Commands
+
+```sh
+memory-gate-review list                       # pending: id, revision, created, consumer, target, length, first line
+memory-gate-review show 12 --vault DIR        # every field and the full text; --vault is optional
+memory-gate-review approve 12 --revision 1
+memory-gate-review reject 12 --revision 1
+memory-gate-review unwritten                  # approved, not written: queued, writing, failed (with the reason)
+memory-gate-review requeue 12 --revision 4    # a failed write goes back to the queue
+memory-gate-review release 12 --revision 3    # a stale claim (the writer died) becomes a failed write
+```
+
+The revision is mandatory for every change. It is the one you saw in `list`, `show` or `unwritten`. If the
+proposal changed since (another approver decided, the writer claimed it), the change is refused with "the
+proposal changed since you looked at it (revision is now X, state S), run show again" and nothing happens.
+
+`reject` also works on an approved write that is queued or failed. It does not work while the writer holds the
+item (`approved/writing`). `release` works only once the claim is older than `claim_timeout_minutes` (default 15).
+
+With `--vault DIR`, `show` also says, read-only, whether the target note exists, whether its sha256 still matches
+the proposal's `base_hash`, and whether the writer would refuse the target path.
+
+### What the approver sees
+
+Everything shown that comes from a proposal (text, target path, source, consumer, failure reason) is neutralised
+for the terminal. Escape sequences, other control characters (newline and tab excepted), format and bidi controls,
+zero-width characters, Unicode tag characters, variation selectors, private-use and unassigned code points, the
+line and paragraph separators, every space other than the plain one (no-break, typographic, ideographic) and the
+letters that are drawn as nothing (Hangul fillers, the braille blank and a few more) appear as visible escapes
+such as `\x1b`, `\u202e` or `\U000e0041`. Every line of the text is prefixed with `| `. A line longer than the
+terminal is cut by the tool itself, and its further rows are prefixed with `|~ `: left to the terminal, a long
+line would wrap into rows without a prefix, and a text padded with spaces could draw rows that look like the
+tool's own. So a proposal cannot hide part of itself or imitate the lines around it.
+
+`show` adds a warning when the text contains invisible or control characters, with their number, and when it
+contains the writer's reserved marker or the heading of a block.
+
+### Exit codes
+
+| Exit code | Meaning |
+|---|---|
+| 0 | done |
+| 1 | refused by the database: stale revision, transition not allowed, proposal not found or not in a queue |
+| 2 | configuration refused: `MG_APPROVER_DSN` missing, a superuser, a role outside `mg_approver`, no connection, `--vault` not a folder |
+
+## The writer
+
+### Configuration
+
+| Variable | Meaning |
+|---|---|
+| `MG_WRITER_DSN` | Postgres DSN of a LOGIN role that is a member of `mg_writer` only; same vetting as the review tool |
+| `MG_VAULT_DIR` | the vault root folder (the folder the sync reads) |
+| `MG_LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING`, `ERROR` or `CRITICAL` |
+
+```sh
+memory-gate-writer [--once] [--max N] [--git | --no-git] [--require-base-hash] [--dry-run]
+```
+
+| Option | Meaning |
+|---|---|
+| `--once` | process the queue once and exit; the default and the only mode |
+| `--max N` | handle at most N items in this run |
+| `--git`, `--no-git` | commit each write, or never use git; by default git is used when the vault is inside a git work tree |
+| `--require-base-hash` | fail proposals without `base_hash` when the target note exists |
+| `--dry-run` | claim nothing, write nothing, report what would happen |
+
+One run first resumes the items this role claimed and never finished, then takes the write queue in proposal
+order. For each item: `mg.claim`, apply to the vault, then `mg.mark_written` or `mg.mark_failed`. A claim lost to
+another writer or to the approver is skipped and counted. Run the writer from cron, a timer or by hand.
+
+### Block format
+
+Writes are append-only. The approved text goes at the end of the target note, after one blank line, as a block
+(format version 1):
+
+    <!-- memory-gate:proposal=12 -->
+    ## Added via Memory Gate (2026-03-02 UTC, proposal 12, from alice)
+
+    <the approved text, exactly as approved>
+    <!-- /memory-gate:proposal=12 -->
+
+- A missing note is created with just the block (mode 0644), and its folders inside the vault.
+- Existing text is never changed or removed.
+- The consumer's name in the header line is one neutralised line.
+- A text containing `memory-gate:proposal=`, or the heading `Added via Memory Gate (`, is refused, by the server
+  when it is proposed and by the writer, so a proposal cannot fake a block or the visible heading of one. The check reads the text the way a person or a language model would: after
+  compatibility normalisation, without invisible characters, combining marks, terminal escape sequences and
+  whitespace, case folded, and with common look-alike dashes and letters (Cyrillic, Greek) folded to ASCII. So
+  `MEMORY-GATE: PROPOSAL=`, a fullwidth spelling or one split by zero-width characters is refused too.
+
+### Failure reasons
+
+Before writing, the writer fails the item when one of these holds. The approver sees the reason in `unwritten`;
+the proposer sees only `failed`.
+
+| Reason | When |
+|---|---|
+| `bad_path` | the target is absolute, contains `..`, has a segment starting with `.` (so `.git/...` and `.obsidian/...` are impossible), control or bidi characters, or is not valid Unicode |
+| `not_markdown` | the target does not end in `.md` |
+| `symlink` | a folder on the way, or the note itself, is a symbolic link (checked with `lstat` for every component, opened with `O_NOFOLLOW` relative to its parent) |
+| `not_a_folder` | a component of the path is a file |
+| `is_directory` | the target is a folder |
+| `not_a_file` | the target is not a regular file |
+| `ambiguous_path` | two spellings (NFC and NFD) of the same name exist |
+| `other_spelling` | a folder or the note exists only under another spelling (letter case, or a look-alike letter the file system folds onto it); the writer never writes through such a name, because the policy rules were matched against the proposed spelling |
+| `body_contains_marker` | the text contains the reserved marker or the heading of a block, or a look-alike of either |
+| `target_missing` | `base_hash` is set but the note does not exist |
+| `stale_base` | the note's sha256 differs from `base_hash`, or the note changed while it was being written |
+| `base_hash_required` | `--require-base-hash` and a proposal without `base_hash` targets an existing note |
+| `too_large` | the note is over 16 MiB |
+| `not_text` | the note is not UTF-8 text |
+| `target_uncommitted` | with git: the note has changes that are not committed |
+| `git_failed` | with git: `git add` or `git commit` failed; the note is restored and unstaged |
+| `io_error` | the file system refused (the errno name is in the reason) |
+
+One more reason is written by the database, not by the writer: `stale claim`, when the approver releases a claim.
+
+After the cause is fixed, the approver sends the item back with `requeue`, or rejects it.
+
+### How a write is made
+
+Paths are normalised to NFC, like the sync does. Each write goes to a hidden temporary file in the same folder, is
+flushed to disk and renamed over the note. An existing note keeps its mode; a new note is linked into place
+without overwriting anything. The note is read again right before the rename: if it changed, a proposal with
+`base_hash` fails `stale_base`, one without is appended to the new text (three attempts, then `stale_base`).
+Writers on the same machine and vault take turns (`flock` on the vault folder).
+
+### Git
+
+On with `--git`, off with `--no-git`, and by default on when the vault is inside a git work tree. Each write is
+committed alone (`git add -- PATH` and `git commit -- PATH`, hooks, signing and fsmonitor disabled) by
+"Memory Gate writer <writer@memory-gate.invalid>" with the message `memory-gate: proposal 12 from alice`.
+`written_ref` is the commit id. Without git, `written_ref` is `sha256:<hash of the new file>`.
+
+The writer refuses to start (exit 2) when the work tree has staged changes, other than the notes of its own
+unfinished claims. `--git` on a folder that is not inside a work tree, or without the `git` command, is refused too.
+
+### Crash recovery
+
+If the note already ends with the exact block of an item (marker, header line, same text), nothing is written
+again and the item is marked written; with git, a pending change of that note is committed first. This covers:
+
+- a crash after the claim and before the write: the next run resumes the claim and writes;
+- a crash between the write and `mark_written`: the next run finds the block and only records it;
+- a claim released as stale after the write: the run that lost the claim exits 1, and after `requeue` the next
+  run finds the block and records it.
+
+### Output and exit codes
+
+The log has counts and proposal ids at `INFO`:
+
+    writer finished: written=1 (already_present=0) failed=0 skipped=0 resumed=0 errors=0 written_ids=1
+
+Failures are counted by reason, for example `failed=1 (stale_base=1)`. Paths appear only at `DEBUG`. The text of a
+proposal or a note never appears.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | every item was written or marked failed |
+| 1 | something could not be finished: a database error, or the outcome could not be recorded after the vault was changed (the next run recovers it) |
+| 2 | configuration refused: a variable missing, a superuser, a role outside `mg_writer`, no connection, the vault not a folder, staged changes, `--max` below 1 |
+
+## Undoing a write
+
+A proposal and its history are never changed. To take an approved text out of the vault, a person removes it:
+with git, `git -C <vault> revert --no-edit <written_ref>` (it conflicts when later blocks follow in the same note:
+then delete the block by hand and commit); without git, delete the block by hand, both marker lines included. Then
+run the sync. See [operations.md](operations.md#an-approved-text-should-not-have-been-approved).
+
+## Known limitations
+
+W1 to W10 and D8 in the [threat model](threat-model.md#known-limitations): proposals without `base_hash` are
+appended without a check, writes are append-only, a small race with editors remains, one writer per vault and
+machine, uncommitted notes wait for a person, a crash can leave a hidden temporary file, the vault root itself is
+trusted, the review tool is a terminal tool without notifications, the look-alike table covers the marker's own
+characters, the review tool escapes by rule and by list, and a slow writer can lose its claim.

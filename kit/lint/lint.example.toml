@@ -1,0 +1,36 @@
+# Configuration of vault_lint.py. Copy next to the vault (not inside it), edit, and pass it with --config.
+# Every key is optional; the values below are the defaults unless a comment says otherwise. Unknown keys are errors.
+# Keep this file in step with the vault's VAULT_SCHEMA.md: the schema says what the rules are, this file is how
+# the linter is told about them.
+
+# The note types of the vault (frontmatter `type:`). FM003 fires on anything else.
+types = ["note", "person", "project", "decision", "meeting", "reference", "journal", "index"]
+
+# ST001: a note whose `last_verified` is older than this many days.
+stale_days = 180
+
+# Folders that hold the output of automated jobs until a person approves it (see "Quarantine" in VAULT_SCHEMA.md).
+# Each sub-folder is one batch and needs a _manifest.md. Notes in there are checked for hygiene only (HY, MG).
+quarantine_prefixes = ["_inbox/"]
+# QR001: a batch still `approved: pending` after this many days.
+quarantine_days = 14
+
+# LK003 (orphans) does not apply to notes with these file names (without .md, case ignored) ...
+hub_names = ["index", "readme", "home", "_hub", "vault_schema", "memory_policy"]
+# ... or with these types ...
+hub_types = ["index"]
+# ... or under these folders (a journal is read by date, not by link). Default: none.
+orphan_exempt_prefixes = ["Journal/"]
+
+# Folders that are not linted at all (their files still count as link targets). Default: none.
+exclude_prefixes = ["Templates/", "Attachments/"]
+
+# Reserved areas: findings under these folders are counted per check and never printed (no file name, no text),
+# so that the output can be shared. Default: none. Use the folders that map to your reserved scopes.
+reserved_prefixes = ["Finance/"]
+
+# HY004: larger notes are reported. 1 MiB is also the limit above which memory-gate-sync skips a note.
+max_note_bytes = 1048576
+
+# Checks to switch off, by id (`python vault_lint.py --list-checks`). Default: none.
+disable = []

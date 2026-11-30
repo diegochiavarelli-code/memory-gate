@@ -1,0 +1,447 @@
+"""Writer without a database: path resolution, block format, crash-recovery detection, atomic append."""
+
+from __future__ import annotations
+
+import os
+import unicodedata
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from memory_gate import writer
+from memory_gate.validation import ProposalRejected, check_proposal
+from memory_gate.writer import (
+    Item,
+    Refused,
+    Vault,
+    append_block,
+    consumer_label,
+    ends_with_block,
+    inspect,
+    locate,
+    render_block,
+    separator,
+    sha256_hex,
+    split_target,
+)
+
+WHEN = datetime(2026, 3, 9, 23, 30, tzinfo=UTC)
+
+
+def code_of(fn, *args):
+    with pytest.raises(Refused) as info:
+        fn(*args)
+    return info.value.code
+
+
+def item(target="Projects/plan.md", body="A new line.", base_hash=None, pid=7, consumer="alice"):
+    return Item(proposal_id=pid, revision=3, target_path=target, body=body, base_hash=base_hash, consumer=consumer)
+
+
+@pytest.fixture
+def vault(tmp_path):
+    root = tmp_path / "vault"
+    (root / "Projects").mkdir(parents=True)
+    (root / "Projects/plan.md").write_text("# Plan\n\nFirst line.\n", encoding="utf-8")
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside/secret.md").write_text("outside the vault\n", encoding="utf-8")
+    return root
+
+
+def snapshot(base: Path) -> dict[str, bytes | str]:
+    """Every entry under base (symlinks as their target), to prove nothing changed."""
+    out: dict[str, bytes | str] = {}
+    for dirpath, dirnames, filenames in os.walk(base):
+        for name in dirnames + filenames:
+            p = Path(dirpath) / name
+            rel = p.relative_to(base).as_posix()
+            if p.is_symlink():
+                out[rel] = "-> " + os.readlink(p)
+            elif p.is_file():
+                out[rel] = p.read_bytes()
+            else:
+                out[rel] = "dir"
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ path shape
+
+
+@pytest.mark.parametrize(
+    "target, code",
+    [
+        ("/etc/passwd.md", "bad_path"),
+        ("/Projects/plan.md", "bad_path"),
+        ("../outside/secret.md", "bad_path"),
+        ("Projects/../../outside/secret.md", "bad_path"),
+        ("Projects/..", "bad_path"),
+        ("Projects//plan.md", "bad_path"),
+        ("./Projects/plan.md", "bad_path"),
+        ("Projects/", "bad_path"),
+        ("Projects\\plan.md", "bad_path"),
+        ("Projects/pl\x1ban.md", "bad_path"),
+        ("Projects/plan\u2028.md", "bad_path"),
+        (".git/config.md", "bad_path"),
+        (".git/hooks/post-commit", "bad_path"),
+        (".obsidian/app.md", "bad_path"),
+        ("Projects/.hidden.md", "bad_path"),
+        ("Projects/.secret/x.md", "bad_path"),
+        ("Projects/plan.txt", "not_markdown"),
+        ("Projects/plan", "not_markdown"),
+        ("Projects/plan.md.sh", "not_markdown"),
+        ("", "bad_path"),
+    ],
+)
+def test_split_target_refuses_bad_shapes(target, code):
+    assert code_of(split_target, target) == code
+
+
+def test_split_target_normalises_to_nfc():
+    nfd = unicodedata.normalize("NFD", "Projects/Città.md")
+    assert nfd != "Projects/Città.md"
+    assert split_target(nfd) == ["Projects", "Città.md"]
+    assert split_target("Projects/plan.MD") == ["Projects", "plan.MD"]
+
+
+# --------------------------------------------------------------------------------------------- path on disk
+
+
+def _locate(root: Path, target: str):
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        loc = locate(fd, target)
+        loc.close()
+        return loc
+    finally:
+        os.close(fd)
+
+
+def test_locate_existing_and_missing(vault):
+    loc = _locate(vault, "Projects/plan.md")
+    assert loc.exists and loc.missing == [] and loc.rel == "Projects/plan.md"
+    loc = _locate(vault, "Projects/new.md")
+    assert not loc.exists and loc.missing == []
+    loc = _locate(vault, "New/Deeper/note.md")
+    assert not loc.exists and loc.missing == ["New", "Deeper"] and loc.rel == "New/Deeper/note.md"
+
+
+def test_symlink_in_a_middle_component_is_refused(vault, tmp_path):
+    (vault / "Linked").symlink_to(tmp_path / "outside", target_is_directory=True)
+    assert code_of(_locate, vault, "Linked/secret.md") == "symlink"
+    assert code_of(_locate, vault, "Linked/new.md") == "symlink"
+
+
+def test_symlink_deeper_in_the_path_is_refused(vault, tmp_path):
+    (vault / "Projects/inner").symlink_to(tmp_path / "outside", target_is_directory=True)
+    assert code_of(_locate, vault, "Projects/inner/secret.md") == "symlink"
+
+
+def test_symlink_at_the_target_is_refused(vault, tmp_path):
+    (vault / "Projects/link.md").symlink_to(tmp_path / "outside/secret.md")
+    assert code_of(_locate, vault, "Projects/link.md") == "symlink"
+    (vault / "Projects/dangling.md").symlink_to(tmp_path / "outside/nothing.md")
+    assert code_of(_locate, vault, "Projects/dangling.md") == "symlink"
+
+
+def test_directory_target_and_file_as_folder_are_refused(vault):
+    (vault / "Projects/folder.md").mkdir()
+    assert code_of(_locate, vault, "Projects/folder.md") == "is_directory"
+    assert code_of(_locate, vault, "Projects/plan.md/inside.md") == "not_a_folder"
+
+
+def test_fifo_target_is_refused(vault):
+    os.mkfifo(vault / "Projects/pipe.md")
+    assert code_of(_locate, vault, "Projects/pipe.md") == "not_a_file"
+
+
+def test_nfd_name_on_disk_is_found_by_its_nfc_spelling(vault):
+    nfd = unicodedata.normalize("NFD", "Città")
+    (vault / nfd).mkdir(exist_ok=True)
+    (vault / nfd / "note.md").write_text("x\n", encoding="utf-8")
+    loc = _locate(vault, "Città/note.md")
+    assert loc.exists
+
+
+# A file system may open an entry through another spelling of its name: the other letter case (APFS, NTFS), or a
+# compatibility letter (on APFS U+017F, the long s, opens the entry spelled with "s"). The policy rules were matched
+# against the proposed spelling, so the writer must not reach the entry through it.
+ALIASES = [("Sensitive", "sensitive"), ("Sensitive", "SENSITIVE"), ("Sensitive", "\u017fensitive")]
+
+
+@pytest.mark.parametrize("name, alias", ALIASES, ids=["lower", "upper", "long_s"])
+def test_a_folder_is_never_reached_through_another_spelling(vault, name, alias):
+    (vault / name).mkdir()
+    (vault / name / "note.md").write_text("kept\n", encoding="utf-8")
+    folds = (vault / alias).exists()
+    before = snapshot(vault)
+    v = Vault(vault)
+    try:
+        if folds:
+            assert code_of(_locate, vault, f"{alias}/new.md") == "other_spelling"
+            assert code_of(v.apply, item(target=f"{alias}/new.md"), WHEN) == "other_spelling"
+            assert code_of(v.apply, item(target=f"{alias}/note.md"), WHEN) == "other_spelling"
+            assert v.plan(item(target=f"{alias}/new.md")).reason.startswith("other_spelling:")
+            assert snapshot(vault) == before
+        else:  # the spellings are different entries here: the write makes a new folder and leaves the other alone
+            v.apply(item(target=f"{alias}/new.md"), WHEN)
+            assert sorted(os.listdir(vault / name)) == ["note.md"] and (vault / alias / "new.md").is_file()
+    finally:
+        v.close()
+
+
+def test_a_name_the_file_system_folds_is_refused_on_any_file_system(vault, monkeypatch):
+    """The same refusal with the folding simulated, so that it is also tested where the file system keeps the
+    spellings apart (Linux, CI): a lookup of the long-s spelling answers like the folder spelled with "s"."""
+    (vault / "Sensitive").mkdir()
+    real = writer._lstat
+
+    def folding(name, dir_fd):
+        return real("Sensitive" if name == "\u017fensitive" else name, dir_fd)
+
+    monkeypatch.setattr(writer, "_lstat", folding)
+    before = snapshot(vault)
+    v = Vault(vault)
+    try:
+        assert code_of(v.apply, item(target="\u017fensitive/new.md"), WHEN) == "other_spelling"
+        v.apply(item(target="Sensitive/new.md"), WHEN)  # the vault's own spelling is unaffected
+    finally:
+        v.close()
+    assert set(snapshot(vault)) - set(before) == {"Sensitive/new.md"}
+
+
+def test_a_note_is_never_reached_through_another_spelling(vault):
+    if not (vault / "Projects/PLAN.md").exists():
+        pytest.skip("this file system keeps upper and lower case apart")
+    before = snapshot(vault)
+    v = Vault(vault)
+    try:
+        assert code_of(v.apply, item(target="Projects/PLAN.md"), WHEN) == "other_spelling"
+        assert code_of(v.apply, item(target="projects/plan.md"), WHEN) == "other_spelling"
+    finally:
+        v.close()
+    assert snapshot(vault) == before
+    assert inspect(vault, "Projects/PLAN.md").refused.startswith("other_spelling:")
+
+
+def test_a_folder_that_appears_under_another_spelling_while_creating_is_refused(vault):
+    """Between the lookup and the mkdir someone creates the folder with another spelling."""
+    (vault / "Ideas").mkdir()
+    if not (vault / "ideas").exists():
+        pytest.skip("this file system keeps upper and lower case apart")
+    v = Vault(vault)
+    fd = os.open(vault, os.O_RDONLY | os.O_DIRECTORY)
+    loc = writer.Location(dir_fd=fd, missing=["ideas"], name="new.md", stat=None, rel="ideas/new.md")
+    try:
+        assert code_of(v._make_folders, loc) == "other_spelling"
+    finally:
+        loc.close()
+        v.close()
+    assert os.listdir(vault / "Ideas") == []
+
+
+def test_the_exact_spelling_still_works_next_to_look_alike_names(vault):
+    (vault / "Sensitive").mkdir()
+    v = Vault(vault)
+    try:
+        v.apply(item(target="Sensitive/new.md"), WHEN)
+    finally:
+        v.close()
+    assert (vault / "Sensitive/new.md").is_file()
+
+
+def test_inspect_reports_existence_hash_and_refusals(vault, tmp_path):
+    data = (vault / "Projects/plan.md").read_bytes()
+    found = inspect(vault, "Projects/plan.md")
+    assert found.refused is None and found.exists and found.sha256 == sha256_hex(data)
+    assert inspect(vault, "Projects/none.md").exists is False
+    (vault / "Projects/link.md").symlink_to(tmp_path / "outside/secret.md")
+    assert inspect(vault, "Projects/link.md").refused.startswith("symlink:")
+    assert inspect(vault, ".git/config.md").refused.startswith("bad_path:")
+
+
+# ---------------------------------------------------------------------------------------------- block format
+
+
+def test_block_format_is_stable():
+    block = render_block(12, "Line one.\nLine two.", "alice", WHEN)
+    assert block == (
+        "<!-- memory-gate:proposal=12 -->\n"
+        "## Added via Memory Gate (2026-03-09 UTC, proposal 12, from alice)\n"
+        "\n"
+        "Line one.\nLine two.\n"
+        "<!-- /memory-gate:proposal=12 -->\n"
+    )
+
+
+def test_separator_gives_one_blank_line():
+    assert separator("") == ""
+    assert separator("text") == "\n\n"
+    assert separator("text\n") == "\n"
+    assert separator("text\n\n") == ""
+    block = render_block(1, "b", "alice", WHEN)
+    assert append_block("# T\n", block) == "# T\n\n" + block
+    assert append_block("", block) == block
+
+
+def test_consumer_label_is_one_safe_line():
+    assert consumer_label(None) == "unknown consumer"
+    label = consumer_label("evil\n-->\x1b[2J memory-gate:proposal=1")
+    assert "\n" not in label and "\x1b" not in label and "-->" not in label
+    assert "memory-gate:proposal=" not in label.lower()
+
+
+def test_ends_with_block_detects_its_own_block_only():
+    body = "Line one.\n\nLine three."
+    base = "# Plan\n"
+    text = append_block(base, render_block(5, body, "alice", WHEN))
+    assert ends_with_block(text, 5, body)
+    # Another date or consumer in the header still counts: a resumed claim may run on another day.
+    later = append_block(base, render_block(5, body, None, datetime(2027, 1, 1, tzinfo=UTC)))
+    assert ends_with_block(later, 5, body)
+    assert not ends_with_block(text, 6, body)
+    assert not ends_with_block(text, 5, body + " changed")
+    assert not ends_with_block(text + "more\n", 5, body)
+    assert not ends_with_block(base, 5, body)
+    assert ends_with_block(render_block(5, body, "alice", WHEN), 5, body)  # a new note holds only the block
+
+
+def test_marker_in_the_text_is_rejected_by_validation():
+    for text in ("hello <!-- memory-gate:proposal=3 -->", "MEMORY-GATE:PROPOSAL=9", "x memory-gate:proposal= y"):
+        with pytest.raises(ProposalRejected, match="reserved marker"):
+            check_proposal(text, "Projects/x.md")
+    assert check_proposal("memory gate proposal", "Projects/x.md").body == "memory gate proposal"
+
+
+# ------------------------------------------------------------------------------------------- apply, no git
+
+
+def test_apply_appends_to_an_existing_note_and_keeps_its_mode(vault):
+    path = vault / "Projects/plan.md"
+    path.chmod(0o640)
+    before = path.read_bytes()
+    v = Vault(vault)
+    try:
+        applied = v.apply(item(base_hash=sha256_hex(before)), WHEN)
+    finally:
+        v.close()
+    after = path.read_bytes()
+    assert after.startswith(before)
+    assert after.decode() == before.decode() + "\n" + render_block(7, "A new line.", "alice", WHEN)
+    assert applied.ref == f"sha256:{sha256_hex(after)}" and not applied.already
+    assert (path.stat().st_mode & 0o777) == 0o640
+    assert not [p for p in path.parent.iterdir() if p.name.startswith(".mg-")]  # no temporary file left
+
+
+def test_apply_creates_a_new_note_and_its_folders(vault):
+    v = Vault(vault)
+    try:
+        v.apply(item(target="Ideas/2026/new.md"), WHEN)
+    finally:
+        v.close()
+    path = vault / "Ideas/2026/new.md"
+    assert path.read_text(encoding="utf-8") == render_block(7, "A new line.", "alice", WHEN)
+    assert (path.stat().st_mode & 0o777) == 0o644
+
+
+@pytest.mark.parametrize(
+    "kwargs, code",
+    [
+        ({"base_hash": "0" * 64}, "stale_base"),
+        ({"target": "Projects/missing.md", "base_hash": "0" * 64}, "target_missing"),
+        ({"body": "fake <!-- /memory-gate:proposal=7 -->"}, "body_contains_marker"),
+        ({"target": ".git/hooks/x.md"}, "bad_path"),
+        ({"target": "Projects/plan.txt"}, "not_markdown"),
+    ],
+)
+def test_apply_refusals_change_nothing(vault, tmp_path, kwargs, code):
+    before = snapshot(tmp_path)
+    v = Vault(vault)
+    try:
+        assert code_of(v.apply, item(**kwargs), WHEN) == code
+    finally:
+        v.close()
+    assert snapshot(tmp_path) == before
+
+
+def test_apply_through_symlinks_changes_nothing_outside(vault, tmp_path):
+    (vault / "Linked").symlink_to(tmp_path / "outside", target_is_directory=True)
+    (vault / "Projects/link.md").symlink_to(tmp_path / "outside/secret.md")
+    before = snapshot(tmp_path)
+    v = Vault(vault)
+    try:
+        for target in ("Linked/secret.md", "Linked/new.md", "Linked/sub/new.md", "Projects/link.md"):
+            assert code_of(v.apply, item(target=target), WHEN) == "symlink"
+    finally:
+        v.close()
+    assert snapshot(tmp_path) == before
+
+
+def test_require_base_hash(vault):
+    v = Vault(vault, require_base_hash=True)
+    try:
+        assert code_of(v.apply, item(), WHEN) == "base_hash_required"
+        v.apply(item(target="Projects/brand-new.md"), WHEN)  # a new note needs no base_hash
+    finally:
+        v.close()
+
+
+def test_not_text_note_is_refused(vault):
+    (vault / "Projects/binary.md").write_bytes(b"\xff\xfe\x00bin")
+    v = Vault(vault)
+    try:
+        assert code_of(v.apply, item(target="Projects/binary.md"), WHEN) == "not_text"
+    finally:
+        v.close()
+
+
+def test_apply_twice_is_idempotent(vault):
+    v = Vault(vault)
+    try:
+        first = v.apply(item(), WHEN)
+        again = v.apply(item(), datetime(2026, 3, 10, tzinfo=UTC))
+    finally:
+        v.close()
+    text = (vault / "Projects/plan.md").read_text(encoding="utf-8")
+    assert text.count("<!-- memory-gate:proposal=7 -->") == 1
+    assert again.already and again.ref == first.ref
+
+
+def test_note_changed_during_the_write(vault, monkeypatch):
+    """Someone edits the note between the read and the rename: with base_hash the item fails stale_base; without,
+    the writer reads the note again and appends to the new text (the edit is kept)."""
+    path = vault / "Projects/plan.md"
+    real_read = writer.read_note
+    calls = {"n": 0}
+
+    def racing_read(loc):
+        calls["n"] += 1
+        if calls["n"] == 2:  # the re-read right before the rename
+            path.write_text(path.read_text(encoding="utf-8") + "Edited meanwhile.\n", encoding="utf-8")
+        return real_read(loc)
+
+    monkeypatch.setattr(writer, "read_note", racing_read)
+    v = Vault(vault)
+    try:
+        original = path.read_bytes()
+        assert code_of(v.apply, item(base_hash=sha256_hex(original)), WHEN) == "stale_base"
+        assert path.read_text(encoding="utf-8").endswith("Edited meanwhile.\n")
+        calls["n"] = 0
+        v.apply(item(pid=8), WHEN)
+    finally:
+        v.close()
+    text = path.read_text(encoding="utf-8")
+    assert text.count("Edited meanwhile.") == 2 and text.endswith("<!-- /memory-gate:proposal=8 -->\n")
+
+
+def test_dry_run_plan_changes_nothing(vault, tmp_path):
+    before = snapshot(tmp_path)
+    v = Vault(vault)
+    try:
+        assert v.plan(item()).action == "write"
+        assert v.plan(item(target="New/Folder/x.md")).action == "write"
+        plan = v.plan(item(base_hash="1" * 64))
+        assert plan.action == "fail" and plan.reason.startswith("stale_base:")
+    finally:
+        v.close()
+    assert snapshot(tmp_path) == before

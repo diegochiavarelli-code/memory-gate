@@ -1,0 +1,5 @@
+[extend]
+useDefault = true
+
+[allowlist]
+# Exceptions for fake test credentials will be added here, each with its path.

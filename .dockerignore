@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+.pytest_cache
+.hypothesis
+**/__pycache__
+*.egg-info
+.env
+.env.*
+tests
+schema
+scripts
+uv.lock
+demo
+**/.env
+**/.env.*

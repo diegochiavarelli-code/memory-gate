@@ -1,0 +1,11 @@
+# vault_lint.py configuration for the demo vault:
+#   python3 kit/lint/vault_lint.py --vault demo/vault --config demo/lint.toml
+#
+# The demo vault is a handful of invented notes kept as plain Markdown: most have no frontmatter, none
+# has a `type`, and they do not link to each other. Those three checks are switched off here; everything else
+# (links, Memory Gate blocks, hidden characters, credentials, symbolic links) runs, and the vault lints clean.
+# Inbox/pasted-message.md, the note that tries to give orders to an assistant, is visible text and produces no
+# finding: the linter looks for what a person cannot see or a tool cannot parse, not for persuasion.
+reserved_prefixes = ["Finance/"]
+orphan_exempt_prefixes = ["Journal/"]
+disable = ["FM001", "FM003", "LK003"]

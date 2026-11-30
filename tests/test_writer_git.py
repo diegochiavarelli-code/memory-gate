@@ -1,0 +1,168 @@
+"""Writer and git, without a database: one commit per write with only that file, restore on failure."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from memory_gate import writer
+from memory_gate.writer import Git, GitError, Item, Refused, Vault, sha256_hex
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+
+WHEN = datetime(2026, 3, 9, tzinfo=UTC)
+
+
+def git(repo: Path, *args: str) -> str:
+    env = {"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_COMMITTER_NAME": "Test",
+           "GIT_COMMITTER_EMAIL": "test@example.com", "HOME": str(repo.parent), "PATH": "/usr/bin:/bin:/usr/local/bin"}
+    out = subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", *args], capture_output=True,
+                         env=env, check=True)
+    return out.stdout.decode()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "vault"
+    (root / "Projects").mkdir(parents=True)
+    (root / "Projects/plan.md").write_text("# Plan\n", encoding="utf-8")
+    (root / "Projects/other.md").write_text("# Other\n", encoding="utf-8")
+    git(root, "init", "-q", "-b", "main")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "initial")
+    return root
+
+
+def item(target="Projects/plan.md", body="Added text.", pid=3, consumer="alice", base_hash=None):
+    return Item(proposal_id=pid, revision=3, target_path=target, body=body, base_hash=base_hash, consumer=consumer)
+
+
+def test_detect(repo, tmp_path):
+    assert Git.detect(repo)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert not Git.detect(plain)
+
+
+def test_commit_has_only_that_file_and_the_writer_identity(repo):
+    (repo / "Projects/other.md").write_text("# Other\nunstaged edit\n", encoding="utf-8")  # must stay out
+    (repo / "untracked.md").write_text("u\n", encoding="utf-8")
+    v = Vault(repo, git=Git(repo))
+    try:
+        applied = v.apply(item(base_hash=sha256_hex(b"# Plan\n")), WHEN)
+    finally:
+        v.close()
+    assert applied.ref == git(repo, "rev-parse", "HEAD").strip()
+    assert git(repo, "show", "--name-only", "--format=", "HEAD").split() == ["Projects/plan.md"]
+    assert git(repo, "log", "-1", "--format=%an <%ae>|%cn <%ce>|%s").strip() == (
+        "Memory Gate writer <writer@memory-gate.invalid>|Memory Gate writer <writer@memory-gate.invalid>|"
+        "memory-gate: proposal 3 from alice"
+    )
+    status = git(repo, "status", "--porcelain")
+    assert " M Projects/other.md" in status and "?? untracked.md" in status and "plan.md" not in status
+
+
+def test_new_note_in_a_new_folder_is_committed(repo):
+    v = Vault(repo, git=Git(repo))
+    try:
+        v.apply(item(target="Ideas/new.md"), WHEN)
+    finally:
+        v.close()
+    assert git(repo, "show", "--name-only", "--format=", "HEAD").split() == ["Ideas/new.md"]
+
+
+def test_hooks_are_not_run(repo):
+    marker = repo.parent / "hook-ran"
+    hook = repo / ".git/hooks/pre-commit"
+    hook.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+    v = Vault(repo, git=Git(repo))
+    try:
+        v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert not marker.exists()
+
+
+def test_consumer_is_neutralised_in_the_commit_message(repo):
+    v = Vault(repo, git=Git(repo))
+    try:
+        v.apply(item(consumer="bad\nSigned-off-by: someone\x1b[2J"), WHEN)
+    finally:
+        v.close()
+    message = git(repo, "log", "-1", "--format=%B").strip()
+    assert "\n" not in message and "\x1b" not in message
+
+
+def test_uncommitted_target_is_refused(repo):
+    (repo / "Projects/plan.md").write_text("# Plan\nhuman edit, not committed\n", encoding="utf-8")
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(Refused) as info:
+            v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert info.value.code == "target_uncommitted"
+    assert (repo / "Projects/plan.md").read_text(encoding="utf-8") == "# Plan\nhuman edit, not committed\n"
+
+
+@pytest.mark.parametrize("stage", ["add", "commit"])
+def test_git_failure_restores_the_note_and_unstages_it(repo, monkeypatch, stage):
+    head = git(repo, "rev-parse", "HEAD")
+    real_run = Git.run
+
+    def failing(self, *args, check=True):
+        if args[0] == stage:  # for "commit", the add before it has really staged the note
+            raise GitError(f"git {stage} failed with exit code 128")
+        return real_run(self, *args, check=check)
+
+    monkeypatch.setattr(Git, "run", failing)
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(Refused) as info:
+            v.apply(item(), WHEN)
+        assert info.value.code == "git_failed"
+        with pytest.raises(Refused):
+            v.apply(item(target="Fresh/new.md"), WHEN)
+    finally:
+        v.close()
+    monkeypatch.undo()
+    assert (repo / "Projects/plan.md").read_text(encoding="utf-8") == "# Plan\n"
+    assert not (repo / "Fresh").exists()
+    assert git(repo, "rev-parse", "HEAD") == head
+    assert git(repo, "status", "--porcelain") == ""
+
+
+def test_real_git_failure_with_a_locked_index(repo):
+    (repo / ".git/index.lock").write_text("", encoding="utf-8")
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(Refused) as info:
+            v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert info.value.code == "git_failed"
+    assert (repo / "Projects/plan.md").read_text(encoding="utf-8") == "# Plan\n"
+
+
+def test_resume_commits_a_block_written_before_a_crash(repo):
+    v = Vault(repo, git=Git(repo))
+    try:
+        # Crash between the write and the commit: the block is in the file, not committed.
+        loc = writer.locate(v.root_fd, "Projects/plan.md")
+        new = writer.append_block("# Plan\n", writer.render_block(3, "Added text.", "alice", WHEN))
+        writer._close_folders(v._write(loc, b"# Plan\n", new.encode()))
+        loc.close()
+        applied = v.apply(item(), WHEN)
+        assert applied.already
+        assert applied.ref == git(repo, "rev-parse", "HEAD").strip()
+        # Crash after the commit, before mark_written: the ref is the commit that wrote the note.
+        again = v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert again.already and again.ref == applied.ref
+    assert (repo / "Projects/plan.md").read_text(encoding="utf-8").count("<!-- memory-gate:proposal=3 -->") == 1
