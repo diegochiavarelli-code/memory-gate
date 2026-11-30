@@ -13,8 +13,9 @@ psql "$OWNER_DSN" -v ON_ERROR_STOP=1 -f 001_core.sql -f 002_proposals.sql -f 003
 ```
 
 Each file runs in one transaction and can be re-applied: settings and data are kept, privileges of the project
-roles are reset to the values below. A production setup, with the owner role and the login roles, is in
-[`docs/operations.md`](../docs/operations.md#installing).
+roles are reset to the values below. The files are also inside the installed package, and
+`memory-gate-admin schema apply` applies every numbered file in order without a checkout. A production setup, with
+the owner role and the login roles, is in [`docs/operations.md`](../docs/operations.md#installing).
 
 ## Roles
 

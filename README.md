@@ -5,7 +5,7 @@ One authoritative vault. Many assistants. Scoped reads. Human-approved writes.
 ## What it is
 
 Memory Gate puts a wall around a folder of Markdown notes that several AI assistants share. It is an MCP server
-plus four small command-line tools, written in Python on top of Postgres. Each assistant reads only the part of
+plus six small command-line tools, written in Python on top of Postgres. Each assistant reads only the part of
 the vault its scope allows. No assistant can change a note: it can only propose text. A person approves or rejects
 each proposal, and one writer appends the approved text to the vault.
 
@@ -78,6 +78,7 @@ More in [docs/architecture.md](docs/architecture.md).
 | Piece | What it does | Reference |
 |---|---|---|
 | `memory-gate` | the MCP server (streamable HTTP, or local stdio for one consumer). Five tools: `search`, `fetch`, `recent`, `propose`, `my_proposals` | [docs/server.md](docs/server.md) |
+| `memory-gate-admin` | sets a database up as its owner, one command per step: applies the schema shipped in the package, registers scopes, creates each consumer's and each tool's login role with a random password and token written to a file of mode 600 (never shown), sets the path policy | [docs/operations.md](docs/operations.md#installing) |
 | `memory-gate-sync` | copies a folder of Markdown notes into Postgres, with a scope per path prefix | [docs/sync.md](docs/sync.md) |
 | `memory-gate-review` | the approver's terminal tool: `list`, `show`, `approve`, `reject`, `unwritten`, `requeue`, `release` | [docs/review-and-writer.md](docs/review-and-writer.md) |
 | `memory-gate-writer` | the one writer: appends approved proposals to the vault, append-only, one git commit each | [docs/review-and-writer.md](docs/review-and-writer.md) |
@@ -194,14 +195,16 @@ describes the neighbouring kinds of tools and compares one named project, fact b
 - **Maintained by one person, on a best-effort basis.** No roadmap promises and no guaranteed response time.
 - **Not audited by a third party.** The evidence is the test suite and the verifier.
 - **In scope:** fixes to the invariants above, to the tools and to the documentation.
-- **Out of scope for now:** OAuth, several vaults in one deployment, a web interface, vector search, a hosted
-  service, Windows.
+- **Planned next:** OAuth, which hosted clients such as ChatGPT require for a protected server, and an optional
+  search by meaning.
+- **Out of scope for now:** several vaults in one deployment, a web interface, a hosted service, Windows.
 
-Platforms. The package needs Python 3.12 or later, and the schema PostgreSQL 16 or later. The test suite was last
-run on macOS (arm64) with Python 3.12.13 and PostgreSQL 17.11. The CI workflow
-(`.github/workflows/ci.yml`) is set up to run it on Linux (`ubuntu-latest`) against the `postgres:17` image. The
-demo runs the tools in Linux containers (`python:3.12-slim`, `postgres:17-alpine`). PostgreSQL 16 is the declared
-minimum and is not exercised by either. Windows is not supported: the writer relies on POSIX file descriptors and
+Platforms. The package needs Python 3.12 or later, and the schema PostgreSQL 16 or later. The CI workflow
+(`.github/workflows/ci.yml`) runs the test suite on Linux (`ubuntu-latest`, Python 3.12) against PostgreSQL 16
+and 17; it is also run on macOS (arm64). The demo runs the tools in Linux containers (`python:3.12-slim`,
+`postgres:17-alpine`). Not on PyPI yet: install from a checkout, with
+`uvx --from git+https://github.com/diegochiavarelli-code/memory-gate memory-gate-admin --help`, or build the
+image ([docs/operations.md](docs/operations.md#installing)). Windows is not supported: the writer relies on POSIX file descriptors and
 `flock`.
 
 Origin. The design comes from a private single-user setup. This repository is a clean re-implementation of the

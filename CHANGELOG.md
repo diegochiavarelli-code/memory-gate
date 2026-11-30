@@ -24,6 +24,9 @@ The first version. Nothing has been published yet; this is what exists on `main`
   default 50,000, at most 200,000) and says how long the note is.
 - `memory-gate --stdio --consumer NAME`: local stdio mode for one consumer, without a token; the client holds
   that consumer's database credential.
+- `memory-gate-admin`: setup as the schema owner without typing SQL (schema, scopes, consumers, services, path
+  policy); secrets go to mode-600 files, and the server receives only a SCRAM-SHA-256 verifier. The schema files
+  ship inside the package, the image installs from `uv.lock`, and `release.yml` publishes on a `v*` tag.
 - `memory-gate-sync`: one-way copy of a folder of Markdown notes into the database, with scopes by path prefix.
 - `memory-gate-review`: terminal tool for the approver, with proposal text neutralised for the terminal.
 - `memory-gate-writer`: append-only writer with path checks that never follow symbolic links nor reach a folder

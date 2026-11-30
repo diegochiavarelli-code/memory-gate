@@ -222,7 +222,7 @@ def parse_expected(data: Mapping[str, Any]) -> Expected:
 
     consumers = []
     for name, spec in sorted(raw_consumers.items()):
-        if not _CONSUMER_NAME.match(name):
+        if not _CONSUMER_NAME.fullmatch(name):  # fullmatch: `$` alone accepts a trailing newline
             raise VerifyConfigError("expected file: consumer names must match ^[a-z][a-z0-9_]{0,62}$")
         if not isinstance(spec, dict):
             raise VerifyConfigError(f"expected file: consumers.{name} must be a table")
@@ -231,7 +231,7 @@ def parse_expected(data: Mapping[str, Any]) -> Expected:
             raise VerifyConfigError(f"expected file: consumers.{name}: unknown key(s) {', '.join(sorted(extra))}")
         role = _role_name(spec.get("role"), f"consumers.{name}.role")
         scopes = spec.get("scopes")
-        if not isinstance(scopes, list) or not all(isinstance(s, str) and _SCOPE_NAME.match(s) for s in scopes):
+        if not isinstance(scopes, list) or not all(isinstance(s, str) and _SCOPE_NAME.fullmatch(s) for s in scopes):
             raise VerifyConfigError(f"expected file: consumers.{name}.scopes must be a list of scope names")
         if len(set(scopes)) != len(scopes):
             raise VerifyConfigError(f"expected file: consumers.{name}.scopes names a scope twice")

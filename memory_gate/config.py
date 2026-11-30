@@ -116,7 +116,7 @@ def _consumer_variables(env: Mapping[str, str]) -> tuple[dict[str, str], dict[st
             name, target = rest[: -len("_DSN")], dsns
         else:
             raise ConfigError(f"{key}: unknown consumer variable (expected MG_CONSUMER_<NAME>_TOKEN or _DSN)")
-        if not name or not _NAME_RE.match(name):
+        if not name or not _NAME_RE.fullmatch(name):
             raise ConfigError(f"{key}: consumer name must use upper-case letters, digits and underscores")
         target[name] = value
     return tokens, dsns
@@ -184,7 +184,7 @@ def _stdio_consumer(env: Mapping[str, str], requested: str | None) -> tuple[Cons
     name = from_flag or from_env
     if not name:
         raise ConfigError(f"stdio mode needs the consumer to serve: pass --consumer NAME or set {STDIO_CONSUMER_ENV}")
-    if not _NAME_RE.match(name):
+    if not _NAME_RE.fullmatch(name):
         raise ConfigError(f"--consumer / {STDIO_CONSUMER_ENV}: consumer name must use letters, digits and underscores")
     tokens, dsns = _consumer_variables(env)
     dsn = dsns.get(name, "")

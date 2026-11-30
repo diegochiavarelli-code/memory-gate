@@ -8,9 +8,12 @@
 .env
 .env.*
 tests
-schema
 scripts
-uv.lock
+# Not ignored, on purpose: schema/ (the SQL shipped inside the package) and uv.lock (what the image installs).
 demo
 **/.env
 **/.env.*
+# The environment files memory-gate-admin writes, if a person ran it from the checkout.
+**/*.env
+dist
+build

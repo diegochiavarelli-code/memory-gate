@@ -63,10 +63,12 @@ export MG_CONSUMER_BOB_DSN="postgresql://<bob role>:<password>@<host>:5432/<data
 uv run memory-gate
 ```
 
-A token can be made with `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
+`memory-gate-admin consumer add <name>` creates a consumer's role and writes these two lines, with a random
+token and password, to a file of mode 600 ([operations.md](operations.md#installing)). By hand, a token can be
+made with `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
 The `Dockerfile` builds an image that runs the same command as a non-root user (uid 10001) with a health check on
-`/health`. Its `tools` target adds git, for the writer.
+`/health`, with every dependency installed from `uv.lock`. Its `tools` target adds git, for the writer.
 
 ## HTTP interface
 

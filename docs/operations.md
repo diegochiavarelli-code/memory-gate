@@ -1,15 +1,17 @@
 # Operations
 
 What it takes to run Memory Gate for real: a checklist, what to schedule, what to watch, and what to do when
-something goes wrong. Operations are manual in v0.1: there is no installer and no dashboard, and Memory Gate
-sends no notification itself (a scheduled job can tell you that a proposal waits, with a tool of your own).
+something goes wrong. Setting up is one command per step (`memory-gate-admin`); running is still manual in v0.1:
+there is no dashboard, and Memory Gate sends no notification itself (a scheduled job can tell you that a proposal
+waits, with a tool of your own).
 
 Values in `<angle brackets>` are yours to fill in. Role names such as `vault_owner` are examples.
 
 ## Production checklist
 
 - [ ] PostgreSQL 16 or later, one Memory Gate database per cluster (roles are cluster-wide).
-- [ ] A dedicated owner role with `CREATEROLE` that is **not** a superuser applies the schema.
+- [ ] A dedicated owner role with `CREATEROLE` that is **not** a superuser owns the database and applies the
+      schema (`memory-gate-admin` refuses a superuser unless told otherwise).
 - [ ] One LOGIN role per consumer, and one each for the sync, the approver and the writer (and for the job that
       watches the approval queue, if it does not run as the approver). No shared roles, no superusers, no
       connection pooler that shares a login.
@@ -17,7 +19,8 @@ Values in `<angle brackets>` are yours to fill in. Role names such as `vault_own
 - [ ] One random bearer token per consumer, at least 32 characters.
 - [ ] The server listens on `127.0.0.1` behind a reverse proxy that terminates TLS and limits request rate and
       body size.
-- [ ] Each tool has its own environment file, mode 600, readable only by the user that runs it.
+- [ ] Each tool has its own environment file, mode 600, readable only by the user that runs it. The owner's DSN is
+      in none of them.
 - [ ] The vault folder is a git work tree with a remote, writable by the writer's user only (and by the people
       who edit notes).
 - [ ] An expected file for the verifier describes every consumer; `memory-gate-verify --strict` exits 0.
@@ -28,75 +31,199 @@ Values in `<angle brackets>` are yours to fill in. Role names such as `vault_own
 
 ## Installing
 
+Two SQL statements need a superuser and stay manual. Everything after them is one `memory-gate-admin` command per
+step. No step shows a password or a token: they are generated, written to an environment file of mode 600, and
+appear nowhere else.
+
+### Package
+
+Python 3.12 or later. Each of these gives the seven commands: `memory-gate`, `memory-gate-admin`,
+`memory-gate-sync`, `memory-gate-review`, `memory-gate-writer`, `memory-gate-verify` and `memory-gate-pending`.
+
+| From | How |
+|---|---|
+| the repository, without a checkout | `uvx --from git+https://github.com/diegochiavarelli-code/memory-gate memory-gate-admin --help` runs one command; `uv tool install git+https://github.com/diegochiavarelli-code/memory-gate` installs all six |
+| a checkout | `uv sync --no-dev`; the commands are then in `.venv/bin/` (the examples below assume that folder is on the `PATH`) |
+| Docker | `docker build -t memory-gate .` builds the server image from the lock file; `--target tools` adds git for the writer. Both hold every command: `docker run --rm -e MG_OWNER_DSN memory-gate memory-gate-admin schema status`. A tagged release pushes `ghcr.io/diegochiavarelli-code/memory-gate:<version>` and `:<version>-tools`; none has been tagged yet |
+| PyPI | `pip install memory-gate`, **once published on PyPI**: it is not there yet |
+
+The schema files are inside the package, so `memory-gate-admin schema apply` needs no checkout.
+
 ### Database
 
 As a superuser, once:
 
 ```sql
-CREATE ROLE vault_owner LOGIN CREATEROLE PASSWORD '<owner password>';
+CREATE ROLE vault_owner LOGIN CREATEROLE;
 CREATE DATABASE memorygate OWNER vault_owner;
 ```
 
-As the owner (`OWNER_DSN` is `postgresql://vault_owner:<owner password>@<host>:5432/memorygate`), from the
-repository root:
+Give the owner its password with `\password vault_owner` in `psql`: a password typed in a `CREATE ROLE`
+statement can end up in the shell history and in the server log.
+
+Everything else runs as that owner. Keep its DSN in a file of mode 600 that only you can read, and load it into
+the shell for the session; it belongs in no tool's environment:
 
 ```sh
-psql "$OWNER_DSN" -v ON_ERROR_STOP=1 -f schema/001_core.sql -f schema/002_proposals.sql \
-  -f schema/003_outcomes.sql -f schema/004_pending.sql
+# /etc/memory-gate/owner.env holds one line:
+# MG_OWNER_DSN=postgresql://vault_owner:<owner password>@<host>:5432/memorygate
+set -a; . /etc/memory-gate/owner.env; set +a
+
+memory-gate-admin schema apply
+memory-gate-admin scope add finance --description "Reserved: money and contracts"
+memory-gate-admin consumer add alice --scopes finance
+memory-gate-admin consumer add bob
+memory-gate-admin service add sync vault_sync
+memory-gate-admin service add approver vault_approver
+memory-gate-admin service add writer vault_writer
+memory-gate-admin service add notifier vault_notifier   # optional: the job that watches the approval queue
 ```
 
-Then the scopes and the login roles, still as the owner. `kit/MEMORY_POLICY.example.md` keeps this list as a
-written policy:
+| Command | What it does |
+|---|---|
+| `memory-gate-admin schema apply` | applies every packaged schema file in order. Safe to repeat. On the first installation it also closes the database to PUBLIC (`REVOKE ALL ON DATABASE ... FROM PUBLIC`), so that only roles let in by name can connect; `--keep-public` leaves that out, for a database other applications share. Later runs never touch the privileges of the database |
+| `memory-gate-admin schema status` | says whether schema `mg` is installed, who owns it and whether PUBLIC may connect; exit code 1 when it is not installed |
+| `memory-gate-admin scope add NAME` | registers a scope and its marker role `mg_scope_NAME`; `memory-gate-admin scope list` shows the scopes with the number of notes in each |
+| `memory-gate-admin consumer add NAME` | creates the consumer's LOGIN role, in `mg_reader`, `mg_proposer` and the scope `public`, plus the scopes of `--scopes a,b` (they must be registered). `--read-only` leaves out `mg_proposer`, `--no-public` the scope `public`. Writes its token and DSN to a file |
+| `memory-gate-admin service add KIND NAME` | the same for a tool: `KIND` is `sync`, `approver` or `writer`, and the role is a member of that one group. Writes its DSN to a file |
+| `memory-gate-admin consumer list`, `memory-gate-admin service list` | the roles and the `mg_*` roles they hold (names only). Roles are cluster-wide: the column `connects` says whether a role may connect to this database |
+
+`NAME` is a lower-case letter followed by lower-case letters, digits or `_`, and does not start with `mg_` or
+`pg_`. For a consumer it is also the `<NAME>` of its variables and its name in the verifier's expected file.
+
+`MG_OWNER_DSN` must not log in as a superuser: a superuser passes every privilege check in the cluster, so a file
+that holds its DSN is worth the whole server, and no check of the wall applies to what it owns. For a test server
+or the demo, `--allow-superuser` goes on anyway.
+
+### Environment files
+
+`add` writes one file per role, in the current folder unless `--env-file PATH` says otherwise. The file is created
+with mode 600 and is never overwritten: if it exists, the command stops before changing anything. Run the command
+in a folder that is not a git work tree and that no assistant reads. The kit's guard for coding agents
+([`kit/hooks/`](../kit/hooks/README.md)) treats files named `*.env` as secrets by default, like `.env` and `.env.*`.
+
+| Command | Default file | Variables | Where the lines go |
+|---|---|---|---|
+| `consumer add alice` | `mg-consumer-alice.env` | `MG_CONSUMER_ALICE_TOKEN`, `MG_CONSUMER_ALICE_DSN` | the server's environment file; the token also to alice's client |
+| `service add sync vault_sync` | `mg-sync-vault_sync.env` | `MG_SYNC_DSN` | the sync's environment file, next to `MG_VAULT_DIR` and `MG_SCOPES_FILE` |
+| `service add approver vault_approver` | `mg-approver-vault_approver.env` | `MG_APPROVER_DSN` | the environment of the person who approves |
+| `service add writer vault_writer` | `mg-writer-vault_writer.env` | `MG_WRITER_DSN` | the writer's environment file, next to `MG_VAULT_DIR` |
+
+The lines are plain `NAME=value`, read the same way by a shell (`set -a; . file; set +a`), by Docker
+(`--env-file`) and by systemd (`EnvironmentFile=`). The server reads all its consumers from one environment, so
+put their files together, without widening the mode:
+
+```sh
+( umask 077; cat mg-consumer-alice.env mg-consumer-bob.env > /etc/memory-gate/server.env )
+```
+
+Then remove the single files, or keep them where only you can read them. Give each token to its client over a
+channel you trust; it is the consumer's whole identity. `.env.example` lists the other settings of each tool.
+
+In Docker the command runs as uid 10001 and writes inside the container: mount a folder that user can write, and
+name the file there with `--env-file`.
+
+The DSN in a file takes host, port and database from `MG_OWNER_DSN` (and its `sslmode`, when it names one). When
+the role will connect from another machine than the one you are on, say so: `--host db.internal --port 5432`.
+
+The password never reaches the database in clear: the command computes the SCRAM-SHA-256 verifier itself and sends
+only that, so the statement in the server log holds no password. If the client library cannot compute it, the
+command stops; it does not fall back to sending the password.
+
+Each command changes the database in one transaction, and writes the file after the commit. If the file cannot be
+written at that point (a full disk), the role exists and nobody knows its password: the command says so, exits 3,
+and `rotate` (below) sets a new one. Exit codes: 0 done; 1 the database refused or failed and nothing was changed;
+2 refused before anything was attempted; 3 the role was changed but the file was not written.
+
+### Rotating, disabling, removing
+
+```sh
+memory-gate-admin consumer rotate alice --env-file /etc/memory-gate/alice-new.env
+memory-gate-admin service rotate vault_writer --env-file /etc/memory-gate/writer-new.env
+memory-gate-admin consumer disable alice
+memory-gate-admin service disable vault_writer
+```
+
+- `memory-gate-admin consumer rotate NAME` sets a new password and makes a new token, in a new file. The old
+  password stops working at once. The old token works until the server is restarted with the two new lines: a
+  consumer has exactly one token, so there is no overlap period. `memory-gate-admin service rotate NAME` sets a
+  new password for a tool.
+- To change only a token, replace `MG_CONSUMER_<NAME>_TOKEN` in the server's environment file with a new random
+  value (`python3 -c "import secrets; print(secrets.token_urlsafe(32))"`) and restart the server. To change only
+  a password, `\password <role>` in `psql` as the owner, then update the DSN where it is used.
+- `disable` is `ALTER ROLE ... NOLOGIN`: new connections are refused, the role and its memberships stay. The
+  server opens a connection per call, so a disabled consumer is out at its next call. `rotate --enable` lets the
+  role in again, with a new password.
+- Removing a role stays manual, on purpose: it cannot be undone. As the owner:
+
+  ```sql
+  REVOKE ALL ON DATABASE memorygate FROM alice;
+  DROP ROLE alice;
+  ```
+
+  The proposals a consumer made keep its name. Do not give that name to another consumer later: `my_proposals`
+  goes by the name, and the new role would see them as its own.
+
+`rotate` and `disable` touch only roles that hold a Memory Gate group, never the owner or a superuser.
+
+### Path policy
+
+```sh
+memory-gate-admin policy set Finance/ forbidden
+memory-gate-admin policy set Journal/assistant-log/ auto_approve
+memory-gate-admin policy unset Journal/assistant-log/
+memory-gate-admin policy list
+```
+
+The longest matching prefix wins; a path that matches none needs approval. A rule applies to proposals made after
+it is set. `auto_approve` writes without a person and prints a warning: use it only for paths every proposer may
+read anyway ([D1](threat-model.md#known-limitations)). If you keep the policy as a file
+([`kit/policy_rules.example.sql`](../kit/policy_rules.example.sql) makes the table equal to the file), change the
+file too, or the next scheduled run undoes the command.
+
+### What the commands do
+
+The same steps by hand, for reading the command's work or for doing without it. `psql` needs a checkout for the
+schema files:
 
 ```sql
+-- schema apply: psql "$MG_OWNER_DSN" -v ON_ERROR_STOP=1 -f schema/001_core.sql -f schema/002_proposals.sql
+--               -f schema/003_outcomes.sql -f schema/004_pending.sql (every numbered file, in order), and on
+--               the first installation:
+REVOKE ALL ON DATABASE memorygate FROM PUBLIC;
+
+-- scope add finance --description "Reserved: money and contracts"
 SELECT mg.scope_add('finance', 'Reserved: money and contracts');
 
-CREATE ROLE alice LOGIN PASSWORD '<password>' IN ROLE mg_reader, mg_proposer, mg_scope_public, mg_scope_finance;
-CREATE ROLE bob   LOGIN PASSWORD '<password>' IN ROLE mg_reader, mg_proposer, mg_scope_public;
-CREATE ROLE vault_sync     LOGIN PASSWORD '<password>' IN ROLE mg_sync;
-CREATE ROLE vault_approver LOGIN PASSWORD '<password>' IN ROLE mg_approver;
-CREATE ROLE vault_writer   LOGIN PASSWORD '<password>' IN ROLE mg_writer;
+-- consumer add alice --scopes finance
+CREATE ROLE alice LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+GRANT mg_reader, mg_proposer, mg_scope_public, mg_scope_finance TO alice;
+ALTER ROLE alice PASSWORD 'SCRAM-SHA-256$...';  -- the verifier; by hand, \password alice does the same
+GRANT CONNECT ON DATABASE memorygate TO alice;
 
-REVOKE ALL ON DATABASE memorygate FROM PUBLIC;
-GRANT CONNECT ON DATABASE memorygate TO alice, bob, vault_sync, vault_approver, vault_writer;
+-- service add sync vault_sync (approver: mg_approver, writer: mg_writer)
+CREATE ROLE vault_sync LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+GRANT mg_sync TO vault_sync;
+ALTER ROLE vault_sync PASSWORD 'SCRAM-SHA-256$...';
+GRANT CONNECT ON DATABASE memorygate TO vault_sync;
+
+-- consumer disable alice
+ALTER ROLE alice NOLOGIN;
+
+-- policy set Finance/ forbidden
+INSERT INTO mg.policy_rules (path_prefix, category) VALUES ('Finance/', 'forbidden')
+ON CONFLICT (path_prefix) DO UPDATE SET category = EXCLUDED.category;
 ```
 
-A password typed in a `CREATE ROLE` statement can end up in the shell history and in the server log. Create the
-role without one and set it with `\password <role>` in `psql` if that matters to you.
+`kit/MEMORY_POLICY.example.md` keeps the list of consumers and scopes as a written policy.
 
-A role for the job that tells the approver that proposals wait is optional; see
+On PostgreSQL 16 `CREATEROLE` alone does not let a role grant or change another: the owner needs `ADMIN OPTION`
+on it, which it has on every role it created. On a database set up by hand, or by a superuser, the command stops
+and prints the one statement a superuser must run (`GRANT <role> TO <owner> WITH ADMIN OPTION, INHERIT FALSE, SET
+FALSE`).
+
+The role for the job that tells the approver that proposals wait is optional; see
 [Being told that a proposal waits](#being-told-that-a-proposal-waits).
-
-### Package
-
-Python 3.12 or later. From a checkout:
-
-```sh
-uv sync --no-dev
-.venv/bin/memory-gate-verify --help
-```
-
-The six commands are then in `.venv/bin/`: `memory-gate`, `memory-gate-sync`, `memory-gate-review`,
-`memory-gate-writer`, `memory-gate-verify` and `memory-gate-pending`. The examples below assume that folder is on
-the `PATH` of the user that runs them. Other ways: `pip install .` into an environment of your own, or the
-`Dockerfile` (the default target is the server; the `tools` target adds git for the writer).
-
-### Tokens
-
-One per consumer:
-
-```sh
-python3 -c "import secrets; print(secrets.token_urlsafe(32))"
-```
-
-Put the token and the consumer's DSN in the server's environment file (`.env.example` is the template), mode 600.
-Give the token to the client over a channel you trust; it is the consumer's whole identity.
-
-**Rotating a token**: replace `MG_CONSUMER_<NAME>_TOKEN`, restart the server, update the client. The old token
-stops working at the restart. A consumer has exactly one token, so there is no overlap period.
-
-**Rotating a database password**: `\password <role>` as the owner, update the DSN in the environment file of the
-tool that uses it, restart the server if it is a consumer's.
 
 ### Reverse proxy
 
@@ -141,15 +268,17 @@ cloud need the proxy on the public internet; see [connecting-clients.md](connect
 
 ### Verify before the first client connects
 
-Write the expected file ([verify.md](verify.md#the-expected-file)), then:
+Each `add` prints the lines that describe the new role in the verifier's expected file
+([verify.md](verify.md#the-expected-file)). Collect them in one file, then:
 
 ```sh
-export MG_VERIFY_ADMIN_DSN="$OWNER_DSN"
+set -a; . /etc/memory-gate/server.env; set +a
+export MG_VERIFY_ADMIN_DSN="$MG_OWNER_DSN"
 export MG_VERIFY_EXPECTED=/etc/memory-gate/expected.toml
-export MG_CONSUMER_ALICE_DSN="postgresql://alice:<password>@<host>:5432/memorygate"
-export MG_CONSUMER_BOB_DSN="postgresql://bob:<password>@<host>:5432/memorygate"
 memory-gate-verify --strict
 ```
+
+The verifier reads `MG_CONSUMER_ALICE_DSN` and the like from the server's file and probes as each consumer.
 
 ## Scheduling
 
@@ -187,6 +316,8 @@ sync needs to read it; only the writer's user needs to write it.
 already have.
 
 **The role.** As the owner, give the job a login that can count the queue and do nothing else:
+`memory-gate-admin service add notifier vault_notifier` creates it and writes `MG_PENDING_DSN` to a file of mode
+600. By hand:
 
 ```sql
 CREATE ROLE vault_notifier LOGIN PASSWORD '<password>' IN ROLE mg_notifier;
@@ -263,11 +394,12 @@ text or the target of a proposal, which the job's role cannot read.
 ## Upgrading
 
 1. Back up the database and run the restore test.
-2. Update the code (`git pull`, then `uv sync --no-dev`, or rebuild the image).
-3. Re-apply the four schema files as the owner, with the same command as for installing. Each file runs in one
-   transaction and can be re-applied: settings and data are kept, and the privileges of the `mg_*` groups are
-   reset to the documented values. Memberships of your login roles are not touched. A database that has only
-   the first three files fails the verifier: `mg_notifier` and its grants are part of the matrix.
+2. Update the code (`git pull`, then `uv sync --no-dev`; or rebuild the image; or upgrade the installed package).
+3. Re-apply the schema as the owner: `memory-gate-admin schema apply`. It takes every schema file of the new
+   version, in order. Each file runs in one transaction and can be re-applied: settings and data are kept, and
+   the privileges of the `mg_*` groups are reset to the documented values. Memberships of your login roles and
+   the privileges of the database are not touched. A database that lacks a schema file of the new version fails
+   the verifier (`mg_notifier` and its grants, for example, are part of the matrix).
 4. Restart the server.
 5. Run `memory-gate-verify --strict`.
 
@@ -294,16 +426,16 @@ A grant added by hand to an `mg_*` group does not survive step 3. That is intend
 
 1. Take its token out of the server's environment (`MG_CONSUMER_<NAME>_TOKEN` and `_DSN`) and restart the server.
    The consumer is gone at once.
-2. Make its DSN dead too, as the owner:
+2. Make its DSN dead too, as the owner (`ALTER ROLE alice NOLOGIN`):
 
-   ```sql
-   ALTER ROLE alice NOLOGIN;
+   ```sh
+   memory-gate-admin consumer disable alice
    ```
 
 3. `memory-gate-review list`, and reject what it left in the queue. `memory-gate-review unwritten` shows what was
    approved and not yet written.
-4. To bring it back: a new token and a new password (`ALTER ROLE alice LOGIN;` then `\password alice`), never the
-   old ones.
+4. To bring it back: a new token and a new password, never the old ones.
+   `memory-gate-admin consumer rotate alice --enable` makes both, in a new environment file.
 
 What the consumer already read is not unread. Assume it is in that client's history.
 
@@ -376,7 +508,9 @@ pg_restore --exit-on-error -d memorygate <backup>/db.dump
 `roles.sql` reports an error for every role that already exists (the superuser itself, at least); that is
 expected. Then:
 
-1. Set the passwords of the login roles again (`\password <role>`): the backup holds none.
+1. Set the passwords of the login roles again: the backup holds none. `memory-gate-admin consumer rotate <name>`
+   and `memory-gate-admin service rotate <name>` make new ones, in new environment files; `\password <role>` in
+   `psql` sets one by hand.
 2. Apply the database-level privileges again; they are not in the dump:
 
    ```sql

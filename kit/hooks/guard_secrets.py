@@ -25,7 +25,8 @@ What is denied (rule ids in brackets):
                      `extra_credential_commands`, exceptions with `allow_credential_commands`)
   [unparsed]         a command the guard cannot parse that mentions a secret-like name or one of those commands
 
-Secret-like, by default: `.env` and `.env.*` (not `.env.example`, `.env.sample`, `.env.template`, `.env.dist`),
+Secret-like, by default: `.env`, `.env.*` and `*.env` (not `.env.example`, `.env.sample`, `.env.template`,
+`.env.dist`, `example.env`, `sample.env`),
 `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*` (not `*.pub`), `*.p12`, `*.pfx`, `.netrc`,
 `.pgpass`, `.git-credentials`, anything under a folder named `secrets` or `.secrets`, `.aws/credentials`,
 `.kube/config`, `.docker/config.json`, the gcloud credential files, `/proc/<pid>/environ`; plus `extra_globs`.
@@ -1174,12 +1175,13 @@ PATH_FIELDS = ("file_path", "notebook_path", "path")
 # Three pattern forms: `name` (matches the file name), `a/b` (matches the last components of the path), `dir/`
 # (the path is that folder or anything below it, wherever the folder is). All ignore case.
 DEFAULT_SECRET_GLOBS = (
-    ".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "*.p12", "*.pfx",
+    ".env", ".env.*", "*.env", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "*.p12", "*.pfx",
     ".netrc", "_netrc", ".pgpass", ".git-credentials", "secrets/", ".secrets/", ".aws/credentials", ".kube/config",
     ".docker/config.json", ".config/gcloud/application_default_credentials.json", ".config/gcloud/credentials.db",
     ".config/gcloud/access_tokens.db", ".config/gcloud/legacy_credentials/", "/proc/*/environ",
 )
-DEFAULT_ALLOW_GLOBS = (".env.example", ".env.sample", ".env.template", ".env.dist", "*.pub")
+DEFAULT_ALLOW_GLOBS = (".env.example", ".env.sample", ".env.template", ".env.dist", "example.env", "sample.env",
+                       "*.pub")
 
 # Commands that look at a file without showing what is in it, or that only change or remove it.
 PASS_COMMANDS = frozenset((

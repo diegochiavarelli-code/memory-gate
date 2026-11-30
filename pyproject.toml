@@ -6,6 +6,22 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
+keywords = ["mcp", "model-context-protocol", "postgresql", "access-control", "obsidian", "markdown", "notes", "llm"]
+# No "License ::" classifier: with an SPDX expression in `license` (PEP 639) setuptools refuses one, and PyPI shows
+# the licence from the expression.
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Database",
+    "Topic :: Security",
+    "Topic :: Text Processing :: Markup :: Markdown",
+]
 dependencies = [
     "anyio>=4",
     "mcp>=2.3,<3",
@@ -15,8 +31,15 @@ dependencies = [
     "uvicorn>=0.30",
 ]
 
+[project.urls]
+Homepage = "https://github.com/diegochiavarelli-code/memory-gate"
+Repository = "https://github.com/diegochiavarelli-code/memory-gate"
+Issues = "https://github.com/diegochiavarelli-code/memory-gate/issues"
+Documentation = "https://github.com/diegochiavarelli-code/memory-gate/tree/main/docs"
+
 [project.scripts]
 memory-gate = "memory_gate.server:main"
+memory-gate-admin = "memory_gate.admin:cli"
 memory-gate-sync = "memory_gate.sync:cli"
 memory-gate-review = "memory_gate.review:cli"
 memory-gate-writer = "memory_gate.writer:cli"
@@ -34,8 +57,19 @@ dev = [
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools.packages.find]
-include = ["memory_gate*"]
+# The SQL stays in schema/ at the repository root (documents, the demo and the tests point at it) and is shipped
+# as the data of a package named memory_gate.schema, so that `memory-gate-admin schema apply` works from an
+# installed wheel. memory_gate/admin.py reads it with importlib.resources; schema/__init__.py holds no code and
+# exists because an editable install cannot find a namespace package nested under memory_gate. Every *.sql file in
+# the folder is included.
+[tool.setuptools]
+packages = ["memory_gate", "memory_gate.schema"]
+
+[tool.setuptools.package-dir]
+"memory_gate.schema" = "schema"
+
+[tool.setuptools.package-data]
+"memory_gate.schema" = ["*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

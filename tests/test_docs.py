@@ -252,7 +252,7 @@ def console_scripts() -> set[str]:
 def test_every_console_script_is_documented_and_no_other_command_is_named():
     scripts = console_scripts()
     assert scripts == {"memory-gate", "memory-gate-sync", "memory-gate-review", "memory-gate-writer",
-                       "memory-gate-verify", "memory-gate-pending"}
+                       "memory-gate-verify", "memory-gate-pending", "memory-gate-admin"}
     readme, docs = read(REPO / "README.md"), all_docs_text()
     for script in scripts:
         assert f"`{script}`" in readme, f"{script} is not in the README"

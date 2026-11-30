@@ -241,7 +241,7 @@ def check_proposal(
         raise ProposalRejected(f"source is longer than {MAX_SOURCE} characters")
     if idempotency_key is not None and len(idempotency_key) > MAX_IDEMPOTENCY_KEY:
         raise ProposalRejected(f"idempotency_key is longer than {MAX_IDEMPOTENCY_KEY} characters")
-    if base_hash is not None and not _BASE_HASH.match(base_hash):
+    if base_hash is not None and not _BASE_HASH.fullmatch(base_hash):
         raise ProposalRejected("base_hash must be the 64-character hexadecimal content_hash of the target note")
 
     # Postgres text cannot hold a NUL or a lone surrogate; refuse them here with a clear message (target_path is
