@@ -77,12 +77,13 @@ More in [docs/architecture.md](docs/architecture.md).
 
 | Piece | What it does | Reference |
 |---|---|---|
-| `memory-gate` | the MCP server (streamable HTTP). Five tools: `search`, `fetch`, `recent`, `propose`, `my_proposals` | [docs/server.md](docs/server.md) |
+| `memory-gate` | the MCP server (streamable HTTP, or local stdio for one consumer). Five tools: `search`, `fetch`, `recent`, `propose`, `my_proposals` | [docs/server.md](docs/server.md) |
 | `memory-gate-sync` | copies a folder of Markdown notes into Postgres, with a scope per path prefix | [docs/sync.md](docs/sync.md) |
 | `memory-gate-review` | the approver's terminal tool: `list`, `show`, `approve`, `reject`, `unwritten`, `requeue`, `release` | [docs/review-and-writer.md](docs/review-and-writer.md) |
 | `memory-gate-writer` | the one writer: appends approved proposals to the vault, append-only, one git commit each | [docs/review-and-writer.md](docs/review-and-writer.md) |
+| `memory-gate-pending` | tells a scheduled job whether proposals wait: one line and an exit code (0 none, 10 some); delivery is your own tool | [docs/review-and-writer.md](docs/review-and-writer.md#knowing-that-something-waits) |
 | `memory-gate-verify` | a read-only check that a live database still enforces the wall: roles, grants, triggers, and probes as each consumer | [docs/verify.md](docs/verify.md) |
-| `schema/` | three SQL files: roles, the scoped view, proposals, outcomes, history | [schema/README.md](schema/README.md) |
+| `schema/` | four SQL files: roles, the scoped view, proposals, outcomes, history | [schema/README.md](schema/README.md) |
 | `kit/` | what a person needs around it: `kit/VAULT_SCHEMA.md` and a policy template, guard hooks for coding agents (`kit/hooks/`), a vault linter (`kit/lint/vault_lint.py`), a database backup with a restore test (`kit/backup/`) | [kit/README.md](kit/README.md) |
 | `demo/` | all of it in Docker, with a vault of invented notes | [docs/demo.md](docs/demo.md) |
 
@@ -138,7 +139,7 @@ docker compose -f demo/docker-compose.yml --env-file demo/.env --profile tools d
 rm -rf demo/.env demo/backups
 ```
 
-The verifier ends with `verify: 46 passed, 0 failed, 0 warning(s)`. The full walk-through, with the review tool by
+The verifier ends with `verify: 47 passed, 0 failed, 0 warning(s)`. The full walk-through, with the review tool by
 hand, a deliberately broken grant, the backup and the linter, is in [docs/demo.md](docs/demo.md). The demo is for
 one machine, not for production: plain HTTP on localhost, and the schema applied by a superuser.
 
@@ -158,12 +159,14 @@ Each line is an invariant, the mechanism that holds it, and the row of the test 
 | Note text, tokens and DSNs stay out of logs and error messages | One metadata line per call. Database errors are reduced to a class and a code. Client messages are fixed texts | [T10](docs/threat-tests.md#t10) |
 | The wall can be checked from outside | `memory-gate-verify` checks roles, memberships, the effective privileges of every role, triggers and rules against an expected file, and probes as each consumer. It does not compare the text of functions and views with the shipped schema (V5) | [T11](docs/threat-tests.md#t11), [T12](docs/threat-tests.md#t12) |
 
-**Not covered.** The full list, 58 items by category, is in [docs/threat-model.md](docs/threat-model.md). The ones
+**Not covered.** The full list, 59 items by category, is in [docs/threat-model.md](docs/threat-model.md). The ones
 to know before you rely on this:
 
 - The operating system user that runs the tools, the schema owner and any database superuser are outside the
   wall. They can read every scope and disable the triggers.
 - A note is returned as data with a notice that it is not instructions. A language model may follow it anyway.
+- In local stdio mode the client holds a database credential: it can go around the server's checks, not around
+  the database's.
 - Once a client has read a note, Memory Gate has no say in where the client sends it.
 - A stolen token is that consumer until you revoke it. Tokens do not expire.
 - The server speaks plain HTTP and has no rate limit: it needs a reverse proxy in front.

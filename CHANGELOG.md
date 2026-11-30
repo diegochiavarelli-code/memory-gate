@@ -10,7 +10,8 @@ The first version. Nothing has been published yet; this is what exists on `main`
 
 - Scopes as marker roles (`mg_scope_<name>`), and `mg.readable_notes`, a `security_barrier` view that filters on
   the scopes of the role that logged in.
-- Five group roles with minimal privileges: `mg_reader`, `mg_sync`, `mg_proposer`, `mg_approver`, `mg_writer`.
+- Six group roles with minimal privileges: `mg_reader`, `mg_sync`, `mg_proposer`, `mg_approver`, `mg_writer`,
+  `mg_notifier`.
 - Immutable proposals with idempotency keys, a path policy (`needs_approval`, `auto_approve`, `forbidden`) and a
   daily cap per consumer.
 - Outcomes with a revision-checked state machine, a claim for the writer, and an append-only history.
@@ -19,11 +20,16 @@ The first version. Nothing has been published yet; this is what exists on `main`
 ### Tools (`memory_gate/`)
 
 - `memory-gate`: MCP server over streamable HTTP with bearer tokens, one database role per consumer, and the tools
-  `search`, `fetch`, `recent`, `propose`, `my_proposals`.
+  `search`, `fetch`, `recent`, `propose`, `my_proposals`. `fetch` returns a bounded slice (`offset`, `max_chars`:
+  default 50,000, at most 200,000) and says how long the note is.
+- `memory-gate --stdio --consumer NAME`: local stdio mode for one consumer, without a token; the client holds
+  that consumer's database credential.
 - `memory-gate-sync`: one-way copy of a folder of Markdown notes into the database, with scopes by path prefix.
 - `memory-gate-review`: terminal tool for the approver, with proposal text neutralised for the terminal.
 - `memory-gate-writer`: append-only writer with path checks that never follow symbolic links nor reach a folder
   through another spelling of its name, `base_hash` checks, crash recovery and one git commit per write.
+- `memory-gate-pending`: says whether proposals wait (exit 0 or 10) for a scheduled job; `mg_notifier` may call
+  only `mg.pending_summary()` (counts and times).
 - `memory-gate-verify`: read-only verifier of the catalog, the privilege matrix, the memberships, the effective
   privileges of every role, rewrite rules, and live probes as each consumer.
 

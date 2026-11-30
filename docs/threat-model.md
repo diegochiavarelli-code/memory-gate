@@ -14,7 +14,7 @@ Nothing here has been audited by a third party. The evidence is the test suite a
 | The reserved scopes | notes whose scope only some consumers are granted | their text, their titles, their paths and their existence stay hidden from the others |
 | The record | `mg.proposals`, `mg.outcomes`, `mg.outcome_history` | who proposed what, who decided, what was written; never rewritten |
 | The wall | roles, memberships and grants in Postgres | stays as the policy says, and drift is noticed |
-| Credentials | bearer tokens and DSNs in the server's environment | never in logs, error messages or proposals |
+| Credentials | bearer tokens and DSNs in the server's environment (in stdio mode, one consumer's DSN in the client's configuration) | never in logs, error messages or proposals |
 | The approver's attention | the person who runs `memory-gate-review` | sees the whole proposal, and is not flooded |
 
 ## Actors
@@ -31,7 +31,8 @@ Nothing here has been audited by a third party. The evidence is the test suite a
 ## Trust boundaries
 
 1. **MCP client to server.** HTTP with one bearer token per consumer. The token is the identity. Everything a
-   client sends is untrusted.
+   client sends is untrusted. In local stdio mode there is no token: the process serves one consumer, and the
+   client that starts it holds that consumer's database credential (S8).
 2. **Server to Postgres.** The server opens one short connection per call, as the consumer's own LOGIN role. The
    database decides what that role may read and whether it may propose. The server holds no privilege of its own.
 3. **Between database roles.** Reader, proposer, approver, writer and sync each hold the minimum; the owner holds the
@@ -90,8 +91,8 @@ Component documents point here.
 - **D2 Roles are cluster-wide.** `mg_*` roles, scope roles included, are shared by every database on the server:
   run one Memory Gate database per cluster, or separate clusters.
 - **D10 The catalog is readable.** A role that can log in reads PostgreSQL's own catalog: the names of the scope
-  roles, who is a member of what, and the planner's row estimates of the tables. Consumers never hold their DSN
-  (the server does), so this matters only to someone who obtained one.
+  roles, who is a member of what, and the planner's row estimates of the tables. Over HTTP a consumer never holds its
+  DSN (the server does), so this matters to someone who obtained one, and to a client in stdio mode (S8).
 - **D7 No shared-role pooler.** Visibility follows `session_user`: every consumer must log in as its own role. A
   pooler that logs in once and then uses `SET ROLE` would see the union of all scopes.
 - **K2 A client is not controlled after a read.** A consumer with a reserved scope can pass what it read to a web
@@ -103,11 +104,20 @@ Component documents point here.
 
 - **S1 No TLS.** The server speaks plain HTTP. Run it behind a reverse proxy that terminates TLS; never send
   bearer tokens over an unencrypted network.
-- **S2 No throttling and no body limit.** Failed logins are not throttled and request bodies have no size limit.
-  Tokens are long random strings, so guessing one is not practical, but rate limits and size limits belong in the
-  reverse proxy.
+- **S2 No throttling, and only the SDK's body limit.** Failed logins are not throttled (a laptop answered about
+  6,000 wrong tokens per second from one client), idle and slow connections are never cut off, and the only limit
+  on request bodies is the MCP SDK's own (it answered 413 above about 4 MB when measured, without buffering the
+  body). Tokens are long random strings, so guessing one is not practical, but rate limits, size limits and
+  time-outs belong in the reverse proxy.
 - **S3 Shared connection slots.** The limit on database connections is shared by all consumers. A consumer that
-  floods the server can make the others wait or get "busy".
+  floods the server can make the others wait or get "busy": with one consumer running 15 searches at a time on
+  10,000 notes, another consumer's `fetch` went from 20 ms to about one second.
+- **S8 In stdio mode the client holds a database credential.** `memory-gate --stdio` needs the DSN of the
+  consumer's role in the client's configuration, so whoever controls that client can connect to the database
+  directly as that role. The database still enforces the scopes and accepts only proposals, and the writer still
+  refuses its marker and heading; the server's own checks (the credential filter above all, the early marker and
+  path refusals, the statement timeout, the call log, the `fetch` size limit) are skipped. Use HTTP mode when the
+  client is not trusted with a database credential.
 - **S4 No Host-header check.** The DNS-rebinding protection of the MCP SDK is off: every request needs a bearer
   token, which a web page cannot supply, and the check gets in the way behind a reverse proxy.
 
@@ -118,7 +128,8 @@ Component documents point here.
   content of a note it cannot read, and learn whether a path exists. Use `auto_approve` only for paths that every
   proposer may read anyway.
 - **D4 Search does not use the GIN index.** Behind `security_barrier`, `@@` is not leakproof, so `mg.search` scans
-  every readable note. Fine up to a few thousand notes.
+  every readable note. Fine up to a few thousand notes: on a laptop, a search over 10,000 notes (280 MiB) took 0.2
+  to 0.5 seconds, against well under a millisecond with the index.
 
 ### Proposing and approving
 
@@ -137,8 +148,10 @@ Component documents point here.
   spelling the database does not fold is not matched by a `forbidden` or `auto_approve` rule and gets the default,
   or the rule of an enclosing prefix. The writer then refuses it when the path exists in the vault only under
   another spelling (`other_spelling`); on a file system that keeps the spellings apart it is a different folder.
-- **W8 A terminal tool for one person.** `memory-gate-review` has no web interface and no notification of new
-  proposals.
+- **W8 A terminal tool for one person.** `memory-gate-review` has no web interface, and Memory Gate sends no
+  notification: `memory-gate-pending` only lets a scheduled job see that proposals wait, and delivery is the
+  operator's. A member of `mg_notifier` learns which consumers have pending proposals, how many and since when.
+  Names are neutralised for a terminal, not for chat markup.
 - **W9 The look-alike table is small.** The marker and heading checks cover the characters of the marker and of
   the heading only, not every Unicode confusable; a sufficiently exotic spelling could pass. It cannot fool the
   writer's own parsing, which compares exact ASCII.

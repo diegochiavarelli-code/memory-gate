@@ -19,7 +19,7 @@ It never prints them and refuses to overwrite an existing file unless you pass `
 Compose (project name `mgdemo`) then:
 
 1. starts Postgres (`db`), not published on the host;
-2. applies `schema/001-003`, registers the scope `finance` next to `public` and creates five LOGIN roles (`init`);
+2. applies `schema/001-004`, registers the scope `finance` next to `public` and creates five LOGIN roles (`init`);
 3. copies `demo/vault/` into a Docker volume and makes that copy a git work tree (`vault-init`). The writer changes
    only the copy, never `demo/vault/`;
 4. copies the vault into the database with `memory-gate-sync` (`sync`);
@@ -162,7 +162,7 @@ docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm verify
     PASS catalog: nothing in schema mg is reachable by PUBLIC (tables, views, sequences, columns, functions, the schema)
     ...
     PASS probes bob: sees 0 notes in each of the 1 scope(s) it may not read (which hold 3 note(s)); in its own scope(s): public 7
-    verify: 46 passed, 0 failed, 0 warning(s)
+    verify: 47 passed, 0 failed, 0 warning(s)
 
 To see it catch a problem, give bob the reserved scope as the Postgres admin and run it again. The verifier lists
 the failed checks and exits 1:
@@ -175,7 +175,7 @@ docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm verify
     FAIL memberships bob: extra scope(s): finance
     FAIL probes bob: sees notes of scope(s) it may not read: finance (3)
     FAIL probes bob: mg.can_read disagrees with the expected scopes for: finance
-    verify: 43 passed, 3 failed, 0 warning(s)
+    verify: 44 passed, 3 failed, 0 warning(s)
 
 Take the grant back, and the verifier passes again:
 

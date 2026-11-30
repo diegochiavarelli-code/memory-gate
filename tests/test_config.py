@@ -263,3 +263,30 @@ def test_the_two_kinds_of_configuration_cannot_be_blended():
     ):
         with pytest.raises(ConfigError):
             Config(consumers=consumers, stdio_consumer=fixed)
+
+
+def test_a_logged_exception_is_one_line_with_its_class_and_not_its_text():
+    """Libraries log with a traceback; the text of an exception can quote what a client sent."""
+    import io
+    import logging
+
+    from memory_gate.config import OneLineFormatter
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(OneLineFormatter("%(levelname)s %(name)s %(message)s"))
+    logger = logging.getLogger("mcp.server.test_one_line")
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        try:
+            raise ValueError("the client sent: a private sentence of a proposal")
+        except ValueError:
+            logger.exception("Error handling POST request")
+        logger.warning("plain line")
+    finally:
+        logger.removeHandler(handler)
+    assert stream.getvalue().splitlines() == [
+        "ERROR mcp.server.test_one_line Error handling POST request (exception: ValueError)",
+        "WARNING mcp.server.test_one_line plain line",
+    ]

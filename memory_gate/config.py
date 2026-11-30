@@ -248,11 +248,28 @@ def load_config(env: Mapping[str, str] | None = None, *, stdio: bool = False, co
     )
 
 
+class OneLineFormatter(logging.Formatter):
+    """One line per event, at every level. A library that logs with a traceback (the SDK does when a client drops
+    the connection in the middle of a request) gets the class of the exception instead: a stack trace is many
+    lines, and the text of an exception can quote what the client sent."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        exc = record.exc_info[1] if record.exc_info else None
+        if exc is None and not record.exc_text and not record.stack_info:
+            return super().format(record)
+        bare = logging.makeLogRecord(record.__dict__)
+        bare.exc_info, bare.exc_text, bare.stack_info = None, None, None
+        line = super().format(bare).replace("\n", " ")
+        return f"{line} (exception: {type(exc).__name__})" if exc is not None else line
+
+
 def configure_logging(level: str) -> None:
     """Our own logger at the configured level; the SDK and HTTP libraries never below WARNING, so request bodies
     they might print at DEBUG or INFO level stay out of the log. Standard error, named explicitly: in stdio mode
     standard output is the protocol channel."""
-    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s %(message)s", stream=sys.stderr)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(OneLineFormatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    logging.basicConfig(level=level, handlers=[handler])
     logging.getLogger("memory_gate").setLevel(level)
     for noisy in ("mcp", "httpx", "httpcore", "sse_starlette", "uvicorn.access"):
         logging.getLogger(noisy).setLevel(logging.WARNING)

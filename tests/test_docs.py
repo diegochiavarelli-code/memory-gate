@@ -252,7 +252,7 @@ def console_scripts() -> set[str]:
 def test_every_console_script_is_documented_and_no_other_command_is_named():
     scripts = console_scripts()
     assert scripts == {"memory-gate", "memory-gate-sync", "memory-gate-review", "memory-gate-writer",
-                       "memory-gate-verify"}
+                       "memory-gate-verify", "memory-gate-pending"}
     readme, docs = read(REPO / "README.md"), all_docs_text()
     for script in scripts:
         assert f"`{script}`" in readme, f"{script} is not in the README"
@@ -316,7 +316,7 @@ def test_every_known_limitation_is_listed_once_in_the_threat_model():
     doc = read(DOCS / "threat-model.md")
     section = doc.split("## Known limitations", 1)[1].split("\n## ", 1)[0]
     listed = re.findall(r"^- \*\*([A-Z]\d+)\b", section, flags=re.M)
-    expected = [f"{letter}{i}" for letter, count in (("S", 7), ("Y", 6), ("W", 10), ("D", 10), ("V", 5), ("K", 5),
+    expected = [f"{letter}{i}" for letter, count in (("S", 8), ("Y", 6), ("W", 10), ("D", 10), ("V", 5), ("K", 5),
                                                      ("H", 10), ("B", 5)) for i in range(1, count + 1)]
     assert sorted(listed) == sorted(expected)
     assert f"{len(expected)} items" in read(REPO / "README.md")
@@ -328,7 +328,7 @@ def test_every_known_limitation_is_listed_once_in_the_threat_model():
     kit = read(REPO / "kit" / "README.md").split("## What the kit does not do", 1)[1].split("\nNot included", 1)[0]
     assert len(re.findall(r"^- \*\*", kit, flags=re.M)) == 5
     # Each component document points at the list instead of keeping its own.
-    for name, ids in (("server.md", "S1 to S7"), ("sync.md", "Y1 to Y6"), ("review-and-writer.md", "W1 to W10"),
+    for name, ids in (("server.md", "S1 to S8"), ("sync.md", "Y1 to Y6"), ("review-and-writer.md", "W1 to W10"),
                       ("verify.md", "V1 to V5")):
         text = read(DOCS / name)
         assert ids in text and "threat-model.md#" in text, name
@@ -469,7 +469,7 @@ def compose_service(command: str) -> tuple[str | None, list[str], list[str]]:
 
 def test_every_compose_service_named_in_the_documents_exists():
     services, profiles = compose()
-    assert {"db", "init", "vault-init", "sync", "server", "review", "writer", "verify", "backup"} == services
+    assert {"db", "init", "vault-init", "sync", "server", "review", "writer", "verify", "backup", "pending"} == services
     assert profiles == {"tools"}
     problems, seen = [], set()
     for path in DOCUMENTS:

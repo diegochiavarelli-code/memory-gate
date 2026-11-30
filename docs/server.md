@@ -346,7 +346,9 @@ One line per tool call, on standard error:
 
 `outcome` is `ok`, `not_found` or one of the labels above. The log never holds a query, a path, a note or proposal
 text, a token or a DSN. A database error adds one line with the exception class and the SQLSTATE only. A request
-without a valid token adds `access denied: missing or invalid bearer token`. The HTTP access log is off, and the
+without a valid token adds `access denied: missing or invalid bearer token`. An error inside a library (a client
+that drops the connection in the middle of a request, for example) is one line with the class of the exception,
+never its text or a stack trace. The HTTP access log is off, and the
 SDK and HTTP libraries log at `WARNING` or above whatever `MG_LOG_LEVEL` says.
 
 In stdio mode the log is the same and goes to standard error too, where the client that started the process
@@ -354,8 +356,8 @@ collects it. `consumer=` is always the consumer the process was started for.
 
 ## Known limitations
 
-S1 to S7 in the [threat model](threat-model.md#known-limitations): no TLS (put a reverse proxy in front), no
-throttling of failed logins and no request size limit, connection slots shared by all consumers, the SDK's
+S1 to S8 in the [threat model](threat-model.md#known-limitations): no TLS (put a reverse proxy in front), no
+throttling of failed logins and no request size limit of its own, connection slots shared by all consumers, the SDK's
 Host-header check is off, the credential filter is a safety net, `replayed` is information only, optional
 arguments are declared as plain strings. Search is a sequential scan of the readable notes (D4). In stdio mode
 the client holds a database credential: see [What changes in the trust model](#what-changes-in-the-trust-model).

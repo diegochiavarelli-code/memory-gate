@@ -389,7 +389,10 @@ def serve_stdio(config: Config, wire: TextIO) -> None:
         # same with the process's own descriptor 1, and has no parameter for another stream: hence the SDK's
         # lower-level server, as that method uses it.
         async with stdio_server(stdout=anyio.wrap_file(wire)) as (read_stream, write_stream):
-            lowlevel = server._lowlevel_server  # noqa: SLF001
+            lowlevel = getattr(server, "_lowlevel_server", None)
+            if lowlevel is None:  # a private name of the SDK: say so instead of failing with an AttributeError
+                raise SystemExit("memory-gate: stdio mode does not work with this version of the MCP SDK "
+                                 "(it was written for mcp 2.3); use HTTP mode or the locked dependencies")
             await lowlevel.run(read_stream, write_stream, lowlevel.create_initialization_options())
 
     anyio.run(serve)
