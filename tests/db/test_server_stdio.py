@@ -89,8 +89,8 @@ def test_full_path_over_stdio(start, vault):
 
     whole_hash = hashlib.sha256(LONG.encode()).hexdigest()
     first = child.payload("fetch", {"path": "Projects/long.md"})["note"]
-    assert (first["returned_chars"], first["truncated"], first["total_chars"]) == (50_000, True, 60_000)
-    second = child.payload("fetch", {"path": "Projects/long.md", "offset": first["returned_chars"]})["note"]
+    assert (first["returned_chars"], first["truncated"], first["total_chars"]) == (20_000, True, 60_000)
+    second = child.payload("fetch", {"path": "Projects/long.md", "offset": first["returned_chars"], "max_chars": 200_000})["note"]
     assert first["content"] + second["content"] == LONG and second["truncated"] is False
     assert first["content_hash"] == second["content_hash"] == whole_hash
 

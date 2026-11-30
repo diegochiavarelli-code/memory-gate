@@ -30,7 +30,7 @@ MAX_QUERY = 500
 MAX_PATH = 1000
 EXCERPT = 300
 # fetch returns a slice of a note, so that one large note cannot flood a client's context.
-FETCH_DEFAULT_CHARS = 50_000
+FETCH_DEFAULT_CHARS = 20_000
 FETCH_MAX_CHARS = 200_000
 # The largest offset whose slice still fits Postgres integer arithmetic (substr takes a 1-based int4 start, and the
 # end of the slice is start plus length). The sync copies files of at most 1 MiB, so an offset this large is past

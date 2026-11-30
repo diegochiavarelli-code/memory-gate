@@ -65,7 +65,7 @@ class Recorder:
         self.calls.append(("search", consumer))
         return []
 
-    def fetch(self, consumer, path, offset=0, max_chars=50_000):
+    def fetch(self, consumer, path, offset=0, max_chars=20_000):
         self.calls.append(("fetch", consumer))
         return None
 

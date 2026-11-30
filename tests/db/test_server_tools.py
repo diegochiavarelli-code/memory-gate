@@ -321,9 +321,9 @@ def test_fetch_declares_offset_and_max_chars_with_their_defaults(gate):
     properties = tools["fetch"].input_schema["properties"]
     assert list(properties) == ["path", "offset", "max_chars"]
     assert properties["offset"]["default"] == 0
-    assert properties["max_chars"]["default"] == FETCH_DEFAULT_CHARS == 50_000
+    assert properties["max_chars"]["default"] == FETCH_DEFAULT_CHARS == 20_000
     assert tools["fetch"].input_schema["required"] == ["path"]
-    for word in ("max_chars", "offset", "truncated", "returned_chars", "total_chars", "content_hash", "50000",
+    for word in ("max_chars", "offset", "truncated", "returned_chars", "total_chars", "content_hash", "20000",
                  "200000", "not found"):
         assert word in tools["fetch"].description, word
 
@@ -382,7 +382,7 @@ def test_offset_and_max_chars_are_clamped_like_the_other_tools_arguments(gate):
         assert note["total_chars"] == len(text) and note["content_hash"] == sha256(text)
         return note["offset"], note["returned_chars"], note["truncated"], note["content"]
 
-    assert fetch() == (0, 50_000, True, text[:50_000])  # the default no longer returns the whole note
+    assert fetch() == (0, 20_000, True, text[:20_000])  # the default no longer returns the whole note
     assert fetch(max_chars=0) == (0, 1, True, "0")
     assert fetch(max_chars=-5) == (0, 1, True, "0")
     assert fetch(max_chars=1) == (0, 1, True, "0")
@@ -403,8 +403,8 @@ def test_a_one_mebibyte_note_is_read_in_bounded_slices(gate):
     assert len(text.encode("utf-8")) == size  # the largest file the sync copies
     gate.db.add_note("Projects/huge.md", text, title="Huge")
     first = gate.call("alice", "fetch", {"path": "Projects/huge.md"})["note"]
-    assert (first["returned_chars"], first["truncated"], first["total_chars"]) == (50_000, True, len(text))
-    assert first["content"] == text[:50_000]
+    assert (first["returned_chars"], first["truncated"], first["total_chars"]) == (20_000, True, len(text))
+    assert first["content"] == text[:20_000]
     slices, hashes = read_all(gate, "alice", "Projects/huge.md", FETCH_MAX_CHARS)
     assert "".join(slices) == text and hashes == {sha256(text)} == {first["content_hash"]}
     assert [len(s) for s in slices] == [200_000] * (len(text) // 200_000) + [len(text) % 200_000]

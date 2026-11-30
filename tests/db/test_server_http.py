@@ -138,9 +138,9 @@ def test_fetch_returns_bounded_slices_over_http(server):
 
     first = fetch()
     assert (first["offset"], first["returned_chars"], first["total_chars"], first["truncated"]) == (
-        0, 50_000, 60_000, True)
-    rest = fetch(offset=first["offset"] + first["returned_chars"])
-    assert (rest["offset"], rest["returned_chars"], rest["truncated"]) == (50_000, 10_000, False)
+        0, 20_000, 60_000, True)
+    rest = fetch(offset=first["offset"] + first["returned_chars"], max_chars=200_000)
+    assert (rest["offset"], rest["returned_chars"], rest["truncated"]) == (20_000, 40_000, False)
     assert first["content"] + rest["content"] == text
     assert first["content_hash"] == rest["content_hash"] == db.one(
         "admin", "SELECT content_hash FROM mg.notes WHERE path = 'Projects/long.md'")

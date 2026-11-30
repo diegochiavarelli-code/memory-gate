@@ -221,12 +221,12 @@ configuration, and no search by meaning.
 |---|---|---|
 | `path` | string, required | the note's path as returned by `search` or `recent` |
 | `offset` | integer, default 0 | where the slice starts, in characters from the beginning of the note; a negative value counts as 0 |
-| `max_chars` | integer, default 50000 | the most characters to return, clamped to 1 to 200000 |
+| `max_chars` | integer, default 20000 | the most characters to return, clamped to 1 to 200000 |
 
 ```json
 {"notice": "...", "note": {"path": "...", "scope": "...", "title": "...", "content": "<a slice of the note>",
                            "content_hash": "<64 hex characters>", "modified_at": "...",
-                           "total_chars": 61250, "offset": 0, "returned_chars": 50000, "truncated": true}}
+                           "total_chars": 61250, "offset": 0, "returned_chars": 20000, "truncated": true}}
 ```
 
 A call returns at most `max_chars` characters of the note, so that one long note cannot fill a client's context.

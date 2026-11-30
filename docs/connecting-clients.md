@@ -140,9 +140,10 @@ and its heading. The server's own checks on a proposal, the credential filter ab
 way. The whole account is in [server.md](server.md#what-changes-in-the-trust-model). **When the client is not
 trusted with a database credential, use the HTTP configurations above.**
 
-The syntax below was read in each client's official documentation on 2026-11-30. **None of the three
-configurations was run against Memory Gate.** What was run, on 2026-11-30: the server's stdio mode as a child
-process, driven by the test suite with raw JSON-RPC lines and with the client of the MCP Python SDK 2.3.0
+The syntax below was read in each client's official documentation on 2026-11-30. One of the three was run: on
+that day Claude Code 2.1.312 started the server with the JSON form below and called `search` and `fetch`. **The
+Codex and Cursor configurations were not run against Memory Gate.** The stdio mode itself is driven by the test
+suite as a child process, with raw JSON-RPC lines and with the client of the MCP Python SDK 2.3.0
 (`tests/db/test_server_stdio.py`).
 
 In all three:
@@ -272,5 +273,5 @@ Memory Gate decides what a consumer can read. It cannot decide what the client d
   instructions. `MG_INSTRUCTIONS_FILE` replaces the instructions text with your own.
 - The read tools are marked read-only in their annotations; `propose` is not. A client that asks before calling
   tools that are not read-only will ask before each proposal.
-- `fetch` returns at most 50,000 characters of a note per call unless the client asks for more (up to 200,000),
+- `fetch` returns at most 20,000 characters of a note per call unless the client asks for more (up to 200,000),
   and says when more text follows ([server.md](server.md#fetch)).

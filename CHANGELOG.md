@@ -21,7 +21,7 @@ The first version. Nothing has been published yet; this is what exists on `main`
 
 - `memory-gate`: MCP server over streamable HTTP with bearer tokens, one database role per consumer, and the tools
   `search`, `fetch`, `recent`, `propose`, `my_proposals`. `fetch` returns a bounded slice (`offset`, `max_chars`:
-  default 50,000, at most 200,000) and says how long the note is.
+  default 20,000, at most 200,000) and says how long the note is.
 - `memory-gate --stdio --consumer NAME`: local stdio mode for one consumer, without a token; the client holds
   that consumer's database credential.
 - `memory-gate-admin`: setup as the schema owner without typing SQL (schema, scopes, consumers, services, path

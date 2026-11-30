@@ -187,7 +187,7 @@ def build_mcp(
         name="fetch",
         description=(
             "One note by its path (as returned by search or recent), with scope, title, content and content_hash. "
-            "A call returns at most `max_chars` characters (1-200000, default 50000) starting at character "
+            "A call returns at most `max_chars` characters (1-200000, default 20000) starting at character "
             "`offset` (default 0), and says how long the note is: total_chars, offset, returned_chars, truncated. "
             "When truncated is true more text follows: call again with offset = offset + returned_chars. "
             "content_hash is the hash of the whole note, the same for every slice (pass it as base_hash when "
