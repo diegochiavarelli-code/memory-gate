@@ -10,8 +10,11 @@ Configuration (environment):
                          [[rule]]
                          prefix = "Finance/"
                          scope = "finance"
-                     The longest matching prefix wins, ignoring case and Unicode normalisation form (like
-                     mg.policy_rules). Every scope named here must already exist in mg.scopes, or the run stops.
+                     A prefix is a path from the vault root that ends with '/' (a folder and everything below it)
+                     or with '.md' (one note). The longest matching prefix wins, ignoring case and Unicode
+                     normalisation form (like mg.policy_rules). `default`, the scope of the notes outside every
+                     rule, must be written in the file. Every scope named here must already exist in mg.scopes,
+                     or the run stops.
     MG_LOG_LEVEL     DEBUG, INFO (default), WARNING, ERROR.
 
 What is copied: every regular `*.md` file under the root, except hidden files and folders (any name starting with
@@ -19,17 +22,25 @@ What is copied: every regular `*.md` file under the root, except hidden files an
 that are not UTF-8 text, and paths outside the shape the proposal table accepts (see validation.check_target_path).
 Each of these is counted, never fatal.
 
+How the folder is read: through directory descriptors, never through paths. The root is opened once; a subfolder is
+opened relative to its parent's descriptor without following a link, and only if it is still the folder (device
+and inode) its parent's listing showed; a file is opened relative to its folder's descriptor in the same way. A
+folder or file that was swapped for a symbolic link, or for anything else, between the listing and the open is
+skipped and counted (symlink, changed), so nothing behind a link is ever copied under the path of the link.
+
 Deletion: rows whose file is no longer in the folder are deleted, but only after a complete walk. A file that is
-still there but skipped for its content (too large, not text, refused by the database) keeps its old row. If any folder or
-file could not be read, the run writes what it read and deletes nothing. A walk that finds no notes at all while the
-database holds some is treated the same way (an unmounted or wrong folder must not empty the database), unless
---allow-empty is given.
+still there but skipped for its content (too large, not text, refused by the database), or because it was replaced
+while the run was reading the folder (changed), keeps its old row. If any folder or file could not be read, or a
+folder was replaced by something that is not a link, the run writes what it read and deletes nothing. A walk that
+finds no notes at all while the database holds some is treated the same way (an unmounted or wrong folder must not
+empty the database), unless --allow-empty is given.
 
 Scope of the rows that stay: a row this run neither wrote nor deleted (a kept row, or any row after a run that
 deleted nothing) keeps its text but gets the scope the rules give its path now. The scope depends on the path only,
 so a new rule takes effect on every row in the same run, whether or not its file could be copied (rescoped=N).
 
-Log: counts only. Paths appear at DEBUG level only; note text, DSNs and database error messages never appear.
+Log: counts only, and the default scope in use. Paths appear at DEBUG level only, with control and invisible
+characters made visible; note text, DSNs and database error messages never appear.
 
 Exit codes: 0 complete; 1 incomplete (walk errors or a database error: see the log); 2 configuration refused.
 """
@@ -37,13 +48,15 @@ Exit codes: 0 complete; 1 incomplete (walk errors or a database error: see the l
 from __future__ import annotations
 
 import argparse
+import errno
 import logging
 import os
+import stat
 import sys
 import tomllib
 import unicodedata
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -53,13 +66,15 @@ import psycopg2
 import psycopg2.errorcodes
 import psycopg2.extensions
 
-from .validation import ProposalRejected, check_target_path
+from .terminal import neutralise
+from .validation import MAX_TARGET_PATH, ProposalRejected, check_target_path
 
 log = logging.getLogger("memory_gate.sync")
 
 MAX_NOTE_BYTES = 1_048_576
 SCOPE_NAME_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
-SKIP_REASONS = ("hidden", "symlink", "too_large", "not_text", "bad_path", "duplicate_path", "refused_by_db")
+SKIP_REASONS = ("hidden", "symlink", "changed", "too_large", "not_text", "bad_path", "duplicate_path",
+                "refused_by_db")
 # The advisory lock key keeps two syncs from interleaving their upserts and deletes (any 64-bit constant).
 LOCK_KEY = 0x6D675F73796E63  # "mg_sync"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -98,15 +113,27 @@ def _valid_scope_name(name: Any) -> bool:
     )
 
 
+def _shown(name: str) -> str:
+    """A file name or path as a log line may hold it: one line, with every control, format and invisible character
+    as a visible escape (a name is chosen by whoever can write in the vault, and a log is read in a terminal), and
+    the lone surrogates of a name that is not UTF-8 escaped too, so that any log handler can encode the line."""
+    return neutralise(name, single_line=True).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 @dataclass(frozen=True)
 class ScopeMap:
-    default: str = "public"
-    rules: tuple[tuple[str, str], ...] = ()  # (folded prefix, scope), longest prefix first
+    """Which scope a note path gets. `default` has no default value here either: whoever builds a map says which
+    scope the notes outside every rule get."""
+
+    default: str
+    # (folded prefix, scope), longest prefix first. A prefix that ends with '/' is a folder and matches every path
+    # below it; any other prefix is the path of one note and matches that path only.
+    rules: tuple[tuple[str, str], ...] = ()
 
     def scope_for(self, path: str) -> str:
         folded = _fold(path)
         for prefix, scope in self.rules:
-            if folded.startswith(prefix):
+            if folded.startswith(prefix) if prefix.endswith("/") else folded == prefix:
                 return scope
         return self.default
 
@@ -115,35 +142,94 @@ class ScopeMap:
         return {self.default} | {scope for _, scope in self.rules}
 
 
+_PREFIX_FORMS = ('write a folder and everything below it as "Finance/" and one note as "Finance/budget.md", from '
+                 "the vault root")
+
+
+def _rule(i: int, prefix: Any) -> str:
+    """How an error message names rule `i`: by its position in the file, with its prefix only when that is short
+    and has nothing in it that a terminal or a reader could take for something else."""
+    plain = (
+        isinstance(prefix, str)
+        and 0 < len(prefix) <= 60
+        and '"' not in prefix
+        and _shown(prefix) == prefix
+    )
+    return f'scopes file: rule {i} (prefix "{prefix}")' if plain else f"scopes file: rule {i}"
+
+
+def _canonical_prefix(i: int, prefix: Any) -> str:
+    """The prefix of rule `i` in the form note paths have (NFC), or SyncConfigError.
+
+    A prefix follows the grammar of a note path (see note_path) and ends with '/' or '.md'. Everything else is
+    refused, because it would be accepted and then do something else than it says: './Finance/' and 'Finance//'
+    match no note at all, so the notes they were written for would get the default scope; 'finance' without the
+    slash would also match 'finance-old/x.md' and 'financex.md'."""
+    rule = _rule(i, prefix)
+    if not isinstance(prefix, str) or not prefix:
+        raise SyncConfigError(f"{rule}: prefix must be a non-empty string: {_PREFIX_FORMS}")
+    if prefix != prefix.strip():
+        raise SyncConfigError(f"{rule}: prefix has a space or another blank character at its start or end: remove "
+                              f"it ({_PREFIX_FORMS})")
+    if prefix.startswith("/"):
+        raise SyncConfigError(f"{rule}: prefix must be relative to the vault root, without a leading '/': "
+                              f"{_PREFIX_FORMS}")
+    if "\\" in prefix:
+        raise SyncConfigError(f"{rule}: prefix must use '/' between folders, not '\\': {_PREFIX_FORMS}")
+    folder = prefix.endswith("/")
+    body = prefix[:-1] if folder else prefix
+    segments = body.split("/")
+    if ".." in prefix or any(segment in ("", ".") for segment in segments):
+        raise SyncConfigError(f"{rule}: prefix has an empty or '.' segment, or contains '..' (as in './Finance/', "
+                              f"'Finance//' or '../Finance/'): no note path matches it; {_PREFIX_FORMS}")
+    if any(segment.startswith(".") for segment in segments):
+        raise SyncConfigError(f"{rule}: prefix names a hidden file or folder (a name that starts with '.'), which "
+                              "the sync never copies: remove the rule")
+    if not (folder or prefix.lower().endswith(".md")):
+        raise SyncConfigError(f"{rule}: prefix must end with '/' (a folder and everything below it) or with '.md' "
+                              f"(one note); without the '/' it would also match other names that start the same "
+                              f"way: {_PREFIX_FORMS}")
+    path = note_path(body)
+    # A folder prefix must leave room for the shortest note name below it ('a.md'), or no path can match it.
+    if path is None or (folder and len(path) + len("/a.md") > MAX_TARGET_PATH):
+        raise SyncConfigError(f"{rule}: prefix is not the start of a path a note can have (a control or line-"
+                              f"separator character, text that is not valid Unicode, or more than "
+                              f"{MAX_TARGET_PATH} characters): {_PREFIX_FORMS}")
+    return path + "/" if folder else path
+
+
 def parse_scope_map(data: Mapping[str, Any]) -> ScopeMap:
     """Validate the parsed TOML. Unknown keys are errors: a typo must not silently map notes to the default."""
     unknown = set(data) - {"default", "rule"}
     if unknown:
-        raise SyncConfigError(f"scopes file: unknown key(s) {', '.join(sorted(unknown))} (expected default, rule)")
-    default = data.get("default", "public")
+        raise SyncConfigError("scopes file: unknown key(s) "
+                              f"{', '.join(sorted(_shown(str(key)) for key in unknown))} (expected default, rule)")
+    if "default" not in data:
+        # No implicit default: a file that forgets the key must not make every note outside its rules public.
+        raise SyncConfigError('scopes file: default is missing: write the scope of the notes outside every rule, '
+                              'for example default = "public"')
+    default = data["default"]
     if not _valid_scope_name(default):
         raise SyncConfigError("scopes file: default must be a scope name matching ^[a-z][a-z0-9_]{0,30}$")
     rules_raw = data.get("rule", [])
     if not isinstance(rules_raw, list):
         raise SyncConfigError("scopes file: rule must be an array of tables ([[rule]])")
-    rules: dict[str, str] = {}
+    rules: dict[str, tuple[int, str]] = {}  # folded prefix -> (position of its rule, scope)
     for i, rule in enumerate(rules_raw, start=1):
         if not isinstance(rule, dict) or set(rule) != {"prefix", "scope"}:
             raise SyncConfigError(f"scopes file: rule {i} must have exactly the keys prefix and scope")
         prefix, scope = rule["prefix"], rule["scope"]
-        if not isinstance(prefix, str) or not prefix.strip() or prefix != prefix.strip():
-            raise SyncConfigError(
-                f"scopes file: rule {i}: prefix must be a non-empty string without surrounding spaces"
-            )
-        if prefix.startswith("/") or "\\" in prefix:
-            raise SyncConfigError(f"scopes file: rule {i}: prefix must be relative to the vault root and use '/'")
+        folded = _fold(_canonical_prefix(i, prefix))
         if not _valid_scope_name(scope):
-            raise SyncConfigError(f"scopes file: rule {i}: scope must match ^[a-z][a-z0-9_]{{0,30}}$")
-        folded = _fold(prefix)
+            raise SyncConfigError(f"{_rule(i, prefix)}: scope must match ^[a-z][a-z0-9_]{{0,30}}$")
         if folded in rules:
-            raise SyncConfigError(f"scopes file: rule {i}: the same prefix (ignoring case) appears twice")
-        rules[folded] = scope
-    ordered = tuple(sorted(rules.items(), key=lambda item: (-len(item[0]), item[0])))
+            # Also when both rules name the same scope: two spellings of one prefix are a mistake to correct, and
+            # "one of them wins" would hide which.
+            raise SyncConfigError(f"{_rule(i, prefix)}: the same prefix as rule {rules[folded][0]} (prefixes are "
+                                  "compared ignoring letter case and Unicode normalisation form): keep one of them")
+        rules[folded] = (i, scope)
+    ordered = tuple(sorted(((prefix, scope) for prefix, (_, scope) in rules.items()),
+                           key=lambda item: (-len(item[0]), item[0])))
     return ScopeMap(default=default, rules=ordered)
 
 
@@ -239,84 +325,234 @@ class Walk:
         return self.errors == 0
 
 
-def _entries(folder: Path, walk: Walk) -> Iterator[os.DirEntry]:
+# The walk reads the folder through directory descriptors, never through paths. A path is resolved again by the
+# kernel at every use: between the moment a folder is listed and the moment the walk goes into it, a process that
+# can write in the vault could rename the folder away and put a symbolic link in its place, and everything behind
+# the link (a reserved folder of the vault, or a folder outside it) would be copied under the path of the link,
+# with that path's scope. O_NOFOLLOW on the file alone does not help: it protects the last component only. So
+# every folder is opened relative to its parent's descriptor without following a link, and only if it is still
+# the folder the listing showed; every file is opened relative to its folder's descriptor in the same way.
+#
+# A folder waiting to be walked is kept as the steps that lead to it from the root (name, device, inode), not as
+# an open descriptor: a wide vault would otherwise hold one descriptor per pending folder. When its turn comes it
+# is opened again from the root descriptor, step by step, each step checked like the first time. At any moment the
+# walk holds the root, one folder and one more descriptor (the next step, the listing or a file).
+
+_Step = tuple[str, int, int]  # a folder's name in its parent, and the device and inode the parent's listing showed
+
+
+class _NotFollowed(Exception):
+    """A folder or file is no longer what the listing showed. `reason` is the skip counter: 'symlink' when a
+    symbolic link is there now, 'changed' for anything else (another file or folder, another kind of file)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _same_file(st: os.stat_result, dev: int, ino: int) -> bool:
+    return (st.st_dev, st.st_ino) == (dev, ino)
+
+
+def _open_folder(name: str, dir_fd: int, dev: int, ino: int) -> int:
+    """Open the subfolder `name` of the folder held as `dir_fd`, if it is still the folder the listing showed."""
     try:
-        with os.scandir(folder) as it:
-            entries = sorted(it, key=lambda e: e.name)
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):  # a symbolic link: Linux says ELOOP, FreeBSD EMLINK
+            raise _NotFollowed("symlink") from None
+        if exc.errno != errno.ENOTDIR:
+            raise
+        # ENOTDIR is a file on every system, and on macOS a symbolic link too: look once more to name it in the
+        # count. Only the counter depends on this second look; nothing was opened.
+        try:
+            now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            raise _NotFollowed("changed") from None
+        raise _NotFollowed("symlink" if stat.S_ISLNK(now.st_mode) else "changed") from None
+    try:
+        st = os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    if not (stat.S_ISDIR(st.st_mode) and _same_file(st, dev, ino)):
+        os.close(fd)  # another folder under the same name: swapped between the listing and the open
+        raise _NotFollowed("changed")
+    return fd
+
+
+def _open_steps(root_fd: int, steps: tuple[_Step, ...]) -> int:
+    """A descriptor of the folder that `steps` lead to from the root; the caller closes it. Raises _NotFollowed
+    when a step is no longer the folder it was, OSError when one cannot be opened."""
+    fd = os.dup(root_fd)
+    try:
+        for name, dev, ino in steps:
+            parent, fd = fd, _open_folder(name, fd, dev, ino)
+            os.close(parent)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _listing(dir_fd: int, rel: str, walk: Walk) -> list[tuple[str, os.stat_result]]:
+    """What the folder held as `dir_fd` contains now: its entries sorted by name, each with its lstat, which is
+    the identity (kind, device, inode) every later open is compared with. Hidden entries are counted and left out;
+    an entry that cannot be inspected makes the walk incomplete. `rel` is the folder's path below the root ('' or
+    'Projects/2026/'), for the DEBUG lines only."""
+    try:
+        with os.scandir(dir_fd) as it:
+            names = sorted(entry.name for entry in it)
     except OSError as exc:
         walk.errors += 1
         log.warning("cannot list a folder (%s); deletions disabled for this run", type(exc).__name__)
-        log.debug("unreadable folder: %s", folder)
-        return iter(())
-    return iter(entries)
+        log.debug("unreadable folder: %s", _shown(rel or "."))
+        return []
+    listed: list[tuple[str, os.stat_result]] = []
+    for name in names:
+        if name.startswith("."):
+            walk.skipped["hidden"] += 1
+            log.debug("skip hidden: %s", _shown(rel + name))
+            continue
+        try:
+            listed.append((name, os.stat(name, dir_fd=dir_fd, follow_symlinks=False)))
+        except OSError as exc:
+            walk.errors += 1
+            log.warning("cannot inspect an entry (%s); deletions disabled for this run", type(exc).__name__)
+            log.debug("unreadable entry: %s", _shown(rel + name))
+    return listed
 
 
 def walk_vault(root: Path, scopes: ScopeMap, max_bytes: int = MAX_NOTE_BYTES) -> Walk:
     walk = Walk()
-    seen: set[str] = set()
-    stack = [root]
-    while stack:
-        folder = stack.pop()
-        subfolders: list[Path] = []
-        for entry in _entries(folder, walk):
-            rel = Path(entry.path).relative_to(root).as_posix()
-            if entry.name.startswith("."):
-                walk.skipped["hidden"] += 1
-                log.debug("skip hidden: %s", rel)
-                continue
-            try:
-                if entry.is_symlink():
-                    walk.skipped["symlink"] += 1
-                    log.debug("skip symlink: %s", rel)
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    subfolders.append(Path(entry.path))
-                    continue
-                if not (entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(".md")):
-                    continue
-                st = entry.stat(follow_symlinks=False)
-            except OSError as exc:
-                walk.errors += 1
-                log.warning("cannot inspect an entry (%s); deletions disabled for this run", type(exc).__name__)
-                log.debug("unreadable entry: %s", rel)
-                continue
-            path = note_path(rel)
-            if path is None:
-                walk.skipped["bad_path"] += 1
-                log.debug("skip path shape: %r", rel)
-                continue
-            if path in seen:  # two spellings (NFC and NFD) of the same name on a file system that keeps both
-                walk.skipped["duplicate_path"] += 1
-                log.debug("skip duplicate path: %s", path)
-                continue
-            if st.st_size > max_bytes:
-                walk.skipped["too_large"] += 1
-                walk.kept.add(path)
-                log.debug("skip too large: %s", path)
-                continue
-            note = _read_note(Path(entry.path), path, st, scopes, max_bytes, walk)
-            if note is not None:
-                seen.add(path)
-                walk.notes.append(note)
-        stack.extend(reversed(subfolders))
+    try:
+        # The root itself is trusted (a symbolic link there is followed, once, here); everything below it is not.
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        walk.errors += 1
+        log.warning("cannot open the vault folder (%s); deletions disabled for this run", type(exc).__name__)
+        return walk
+    try:
+        _walk(root_fd, scopes, max_bytes, walk)
+    finally:
+        os.close(root_fd)
     return walk
 
 
-def _read_note(file: Path, path: str, st: os.stat_result, scopes: ScopeMap, max_bytes: int, walk: Walk) -> Note | None:
+def _walk(root_fd: int, scopes: ScopeMap, max_bytes: int, walk: Walk) -> None:
+    seen: set[str] = set()
+    stack: list[tuple[_Step, ...]] = [()]
+    while stack:
+        steps = stack.pop()
+        rel = "".join(f"{name}/" for name, _, _ in steps)
+        try:
+            fd = _open_steps(root_fd, steps)
+        except _NotFollowed as skip:
+            walk.skipped[skip.reason] += 1
+            if skip.reason == "symlink":
+                # What a listing would say from now on: the link is skipped and whatever was copied from the
+                # folder that stood here is, on a complete walk, deleted like any note whose file is gone.
+                log.debug("skip symlink (a folder when it was listed): %s", _shown(rel))
+            else:
+                # Not a link: the folder was replaced by another one or by a file while the walk was running.
+                # The rows below it cannot be told apart from rows whose files are gone, so nothing is deleted.
+                walk.errors += 1
+                log.warning("a folder changed between its listing and its reading; skipped, deletions disabled "
+                            "for this run")
+                log.debug("skip changed folder: %s", _shown(rel))
+            continue
+        except OSError as exc:
+            walk.errors += 1
+            log.warning("cannot list a folder (%s); deletions disabled for this run", type(exc).__name__)
+            log.debug("unreadable folder: %s", _shown(rel or "."))
+            continue
+        subfolders: list[tuple[_Step, ...]] = []
+        try:
+            for name, st in _listing(fd, rel, walk):
+                if stat.S_ISLNK(st.st_mode):
+                    walk.skipped["symlink"] += 1
+                    log.debug("skip symlink: %s", _shown(rel + name))
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    subfolders.append((*steps, (name, st.st_dev, st.st_ino)))
+                    continue
+                if not (stat.S_ISREG(st.st_mode) and name.lower().endswith(".md")):
+                    continue
+                path = note_path(rel + name)
+                if path is None:
+                    walk.skipped["bad_path"] += 1
+                    log.debug("skip path shape: %s", _shown(rel + name))
+                    continue
+                if path in seen:  # two spellings (NFC and NFD) of the same name on a file system that keeps both
+                    walk.skipped["duplicate_path"] += 1
+                    log.debug("skip duplicate path: %s", _shown(path))
+                    continue
+                if st.st_size > max_bytes:
+                    walk.skipped["too_large"] += 1
+                    walk.kept.add(path)
+                    log.debug("skip too large: %s", _shown(path))
+                    continue
+                note = _read_note(fd, name, st, path, scopes, max_bytes, walk)
+                if note is not None:
+                    seen.add(path)
+                    walk.notes.append(note)
+        finally:
+            os.close(fd)
+        stack.extend(reversed(subfolders))
+
+
+def _read_at_most(fd: int, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    while limit > 0:
+        chunk = os.read(fd, min(limit, 1 << 20))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        limit -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_note(dir_fd: int, name: str, listed: os.stat_result, path: str, scopes: ScopeMap, max_bytes: int,
+               walk: Walk) -> Note | None:
+    """The note `name` of the folder held as `dir_fd`, read only if it is still the file the listing showed."""
     try:
-        # O_NOFOLLOW: if the file was swapped for a symlink after the scan, opening fails instead of following it.
-        fd = os.open(file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(fd, "rb") as fh:
-            data = fh.read(max_bytes + 1)
+        # O_NOFOLLOW: a file swapped for a symbolic link after the listing is not followed. O_NONBLOCK: one swapped
+        # for a FIFO does not block the open for ever (it has no effect on reading a regular file).
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            walk.skipped["symlink"] += 1
+            log.debug("skip symlink (a file when it was listed): %s", _shown(path))
+            return None
+        walk.errors += 1
+        log.warning("cannot read a file (%s); deletions disabled for this run", type(exc).__name__)
+        log.debug("unreadable file: %s", _shown(path))
+        return None
+    try:
+        try:
+            # The descriptor is checked before anything is read from it, and closed here on every path (a Python
+            # file object would refuse a folder without closing the descriptor it was given).
+            st = os.fstat(fd)
+            same = stat.S_ISREG(st.st_mode) and _same_file(st, listed.st_dev, listed.st_ino)
+            data = _read_at_most(fd, max_bytes + 1) if same else b""
+        finally:
+            os.close(fd)
     except OSError as exc:
         walk.errors += 1
         log.warning("cannot read a file (%s); deletions disabled for this run", type(exc).__name__)
-        log.debug("unreadable file: %s", path)
+        log.debug("unreadable file: %s", _shown(path))
+        return None
+    if not same:
+        # Another file under the same name (an editor that saves by renaming does this), or no longer a regular
+        # file. It is not read in this run; its row, if any, stays as it was until the next one.
+        walk.skipped["changed"] += 1
+        walk.kept.add(path)
+        log.debug("skip changed file: %s", _shown(path))
         return None
     if len(data) > max_bytes:
         walk.skipped["too_large"] += 1
         walk.kept.add(path)
-        log.debug("skip too large: %s", path)
+        log.debug("skip too large: %s", _shown(path))
         return None
     try:
         text = data.decode("utf-8")
@@ -325,7 +561,7 @@ def _read_note(file: Path, path: str, st: os.stat_result, scopes: ScopeMap, max_
     if text is None or "\x00" in text:  # Postgres text cannot hold NUL
         walk.skipped["not_text"] += 1
         walk.kept.add(path)
-        log.debug("skip not UTF-8 text: %s", path)
+        log.debug("skip not UTF-8 text: %s", _shown(path))
         return None
     title = extract_title(text, Path(path).stem)
     return Note(path=path, scope=scopes.scope_for(path), title=title, content=text, modified_at=_mtime(st))
@@ -417,6 +653,9 @@ def run_sync(
     """One sync run. Raises SyncConfigError when the run is refused before anything is written."""
     if not vault.is_dir():
         raise SyncConfigError("MG_VAULT_DIR is not a readable folder")
+    # On every run, also a refused one: the scope that a note outside every rule gets is the one line of the scopes
+    # file that widens what readers see without naming a folder.
+    log.info("scope map: %d rule(s); notes outside every rule get scope %s", len(scopes.rules), _shown(scopes.default))
     try:
         # The operator's own session options first, ours last so that they win (as in db.py).
         theirs = psycopg2.extensions.parse_dsn(dsn).get("options") or ""
@@ -458,7 +697,7 @@ def run_sync(
                     result.skipped["refused_by_db"] += 1
                     walk.kept.add(note.path)
                     log.warning("the database refused one note (sqlstate=%s); skipped", exc.pgcode)
-                    log.debug("refused note: %s", note.path)
+                    log.debug("refused note: %s", _shown(note.path))
                     continue
                 outcome = cur.fetchone()[0]
                 if outcome not in ("inserted", "updated", "unchanged"):
@@ -466,7 +705,7 @@ def run_sync(
                 cur.execute("RELEASE SAVEPOINT note")
                 written.add(note.path)
                 setattr(result, outcome, getattr(result, outcome) + 1)
-                log.debug("%s: %s", outcome, note.path)
+                log.debug("%s: %s", outcome, _shown(note.path))
 
             cur.execute("SELECT path, scope FROM mg.notes")
             present = dict(cur.fetchall())
@@ -480,7 +719,7 @@ def run_sync(
                 cur.execute("DELETE FROM mg.notes WHERE path = ANY(%s)", (gone,))
                 result.deleted = cur.rowcount
                 for path in gone:
-                    log.debug("deleted: %s", path)
+                    log.debug("deleted: %s", _shown(path))
                     del present[path]
 
             # Every row that stays without having been written by this run (its file was skipped for its content
@@ -497,7 +736,7 @@ def run_sync(
                             (scope, sorted(paths), scope))
                 result.rescoped += cur.rowcount
                 for path in sorted(paths):
-                    log.debug("rescoped: %s", path)
+                    log.debug("rescoped: %s", _shown(path))
         if dry_run:
             conn.rollback()
         else:

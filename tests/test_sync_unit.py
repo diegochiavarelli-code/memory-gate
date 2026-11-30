@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import unicodedata
 
 import pytest
 
+from memory_gate import sync
 from memory_gate.sync import (
     ScopeMap,
     SyncConfigError,
@@ -51,8 +53,11 @@ def test_scope_for(path, scope):
 
 
 def test_scope_mapping_ignores_normalisation_form():
-    rules = parse_scope_map({"rule": [{"prefix": unicodedata.normalize("NFD", "Café/"), "scope": "cafe"}]})
+    rules = parse_scope_map(
+        {"default": "public", "rule": [{"prefix": unicodedata.normalize("NFD", "Café/"), "scope": "cafe"}]}
+    )
     assert rules.scope_for(unicodedata.normalize("NFC", "café/menu.md")) == "cafe"
+    assert rules.scope_for(unicodedata.normalize("NFD", "CAFÉ/menu.md")) == "cafe"
     assert rules.default == "public"
     assert rules.scopes == {"public", "cafe"}
 
@@ -64,25 +69,151 @@ def test_scope_map_from_toml_file(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "data",
+    ("data", "message"),
     [
-        {"defualt": "public"},  # typo: unknown key
-        {"default": "Public"},
-        {"default": ""},
-        {"rule": {"prefix": "a/", "scope": "x"}},  # not an array of tables
-        {"rule": [{"prefix": "a/"}]},
-        {"rule": [{"prefix": "a/", "scope": "x", "extra": 1}]},
-        {"rule": [{"prefix": "", "scope": "x"}]},
-        {"rule": [{"prefix": " a/", "scope": "x"}]},
-        {"rule": [{"prefix": "/abs/", "scope": "x"}]},
-        {"rule": [{"prefix": "a\\b/", "scope": "x"}]},
-        {"rule": [{"prefix": "a/", "scope": "bad-name"}]},
-        {"rule": [{"prefix": "a/", "scope": "x"}, {"prefix": "A/", "scope": "y"}]},  # duplicate ignoring case
+        ({"defualt": "public"}, "unknown key"),  # typo
+        ({"default": "Public"}, "default must be a scope name"),
+        ({"default": ""}, "default must be a scope name"),
+        ({"default": "public", "rule": {"prefix": "a/", "scope": "x"}}, "array of tables"),
+        ({"default": "public", "rule": [{"prefix": "a/"}]}, "exactly the keys"),
+        ({"default": "public", "rule": [{"prefix": "a/", "scope": "x", "extra": 1}]}, "exactly the keys"),
+        ({"default": "public", "rule": [{"prefix": "a/", "scope": "bad-name"}]}, "scope must match"),
     ],
 )
-def test_invalid_scope_maps_are_refused(data):
-    with pytest.raises(SyncConfigError):
+def test_invalid_scope_maps_are_refused(data, message):
+    with pytest.raises(SyncConfigError, match=message):
         parse_scope_map(data)
+
+
+def test_a_scope_map_without_default_is_refused():
+    """No implicit default: a file that forgets the key would make every note outside its rules public."""
+    for data in ({}, {"rule": [{"prefix": "Finance/", "scope": "finance"}]}):
+        with pytest.raises(SyncConfigError, match="default is missing"):
+            parse_scope_map(data)
+    with pytest.raises(TypeError):
+        ScopeMap()  # no default in code either
+
+
+def test_a_scopes_file_without_default_stops_the_run_before_anything_is_read(tmp_path, caplog):
+    scopes_file = tmp_path / "scopes.toml"
+    scopes_file.write_text('[[rule]]\nprefix = "Finance/"\nscope = "finance"\n', encoding="utf-8")
+    env = {"MG_SYNC_DSN": "host=127.0.0.1 port=1 dbname=none user=none", "MG_VAULT_DIR": str(tmp_path),
+           "MG_SCOPES_FILE": str(scopes_file)}
+    with caplog.at_level(logging.INFO, logger="memory_gate.sync"):
+        assert sync.main([], env) == 2
+    assert "default is missing" in caplog.text and 'default = "public"' in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("prefix", "stored"),
+    [
+        ("Finance/", "finance/"),  # a folder and everything below it
+        ("Finance/Shared/", "finance/shared/"),
+        ("Finance/budget.md", "finance/budget.md"),  # one note
+        ("Notes/Plan.MD", "notes/plan.md"),  # the extension in any letter case
+        ("README.md", "readme.md"),
+        ("My Folder/", "my folder/"),
+        ("Finance /", "finance /"),  # a folder name may end with a space; the prefix as a whole may not
+        ("archive.md/", "archive.md/"),  # a folder may be called like a note
+        (unicodedata.normalize("NFD", "Caf\xe9/"), "caf\xe9/"),  # stored in NFC
+    ],
+)
+def test_accepted_prefix_forms(prefix, stored):
+    rules = parse_scope_map({"default": "public", "rule": [{"prefix": prefix, "scope": "finance"}]})
+    assert rules.rules == ((stored, "finance"),)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "message"),
+    [
+        ("./Finance/", "empty or '.' segment"),  # matched no note: everything under Finance/ got the default
+        ("Finance//", "empty or '.' segment"),  # the same
+        ("finance", "must end with '/'"),  # also matched finance-old/x.md and financex/y.md
+        ("Finance/notes.txt", "must end with '/'"),
+        ("Finance/ ", "blank character at its start or end"),  # trailing space
+        (" Finance/", "blank character at its start or end"),
+        ("Finance/\t", "blank character at its start or end"),
+        ("/Finance/", "without a leading '/'"),
+        ("/", "without a leading '/'"),
+        ("a\\b/", "not '\\\\'"),
+        ("../Finance/", "contains '\\.\\.'"),
+        ("Finance/../Private/", "contains '\\.\\.'"),
+        ("Finance/./Shared/", "empty or '.' segment"),
+        ("Finance//Shared/", "empty or '.' segment"),
+        ("two..dots/", "contains '\\.\\.'"),  # note paths never contain '..', so no path matches
+        (".obsidian/", "hidden file or folder"),
+        ("Finance/.draft.md", "hidden file or folder"),
+        ("Finance/\x1b[31m/", "not the start of a path a note can have"),
+        ("line\nbreak/", "not the start of a path a note can have"),
+        ("Fin\u2028ance/", "not the start of a path a note can have"),
+        ("caf\udce9/", "not the start of a path a note can have"),  # a lone surrogate: not valid Unicode text
+        ("a" * 497 + "/", "not the start of a path a note can have"),  # no room for a note name below it
+        ("a" * 498 + ".md", "not the start of a path a note can have"),
+        ("", "non-empty string"),
+        (7, "non-empty string"),
+        (["Finance/"], "non-empty string"),
+    ],
+)
+def test_refused_prefix_forms(prefix, message):
+    with pytest.raises(SyncConfigError, match=message) as refused:
+        parse_scope_map({"default": "public", "rule": [{"prefix": "Welcome.md", "scope": "public"},
+                                                       {"prefix": prefix, "scope": "finance"}]})
+    text = str(refused.value)
+    assert "scopes file: rule 2" in text  # named by its position in the file
+    assert text.isprintable() and text.isascii()  # never by a content with odd characters
+    assert "Finance/budget.md" in text or "remove the rule" in text  # and it says how to write it
+
+
+def test_prefix_errors_quote_only_plain_prefixes():
+    def message(prefix):
+        with pytest.raises(SyncConfigError) as refused:
+            parse_scope_map({"default": "public", "rule": [{"prefix": prefix, "scope": "finance"}]})
+        return str(refused.value)
+
+    assert message("finance").startswith('scopes file: rule 1 (prefix "finance"): ')
+    assert message("Finance/ ").startswith('scopes file: rule 1 (prefix "Finance/ "): ')
+    for odd in ("fin\x1b[2Jance", "fin\u202eance", "fin\u200bance", 'fin"ance', "x" * 61):
+        assert message(odd).startswith("scopes file: rule 1: "), odd
+
+
+def test_a_longest_prefix_of_exactly_the_limit_is_accepted():
+    parse_scope_map({"default": "public", "rule": [{"prefix": "a" * 495 + "/", "scope": "finance"},
+                                                   {"prefix": "b" * 497 + ".md", "scope": "finance"}]})
+
+
+@pytest.mark.parametrize(
+    "second",
+    ["finance/", "FINANCE/", unicodedata.normalize("NFD", "Finance/")],
+)
+@pytest.mark.parametrize("scope", ["finance", "public"])
+def test_two_rules_for_the_same_prefix_are_an_error_not_a_winner(second, scope):
+    """Rules that differ only by letter case (or normalisation form) are one prefix written twice. Refused even
+    when both name the same scope: 'one of them wins' would hide which, and the file has a mistake either way."""
+    with pytest.raises(SyncConfigError, match="rule 2.*the same prefix as rule 1.*keep one of them"):
+        parse_scope_map({"default": "public", "rule": [{"prefix": "Finance/", "scope": "finance"},
+                                                       {"prefix": second, "scope": scope}]})
+
+
+def test_two_rules_that_differ_only_by_normalisation_form_are_an_error():
+    nfc, nfd = "Caf\xe9/", unicodedata.normalize("NFD", "Caf\xe9/")
+    assert nfc != nfd
+    with pytest.raises(SyncConfigError, match="the same prefix as rule 1"):
+        parse_scope_map({"default": "public", "rule": [{"prefix": nfc, "scope": "finance"},
+                                                       {"prefix": nfd, "scope": "journal"}]})
+
+
+def test_a_folder_prefix_does_not_match_its_siblings_and_a_note_prefix_matches_one_note():
+    rules = parse_scope_map({"default": "public", "rule": [{"prefix": "finance/", "scope": "finance"},
+                                                           {"prefix": "Journal/2026.md", "scope": "journal"}]})
+    assert rules.scope_for("Finance/x.md") == "finance"
+    assert rules.scope_for("finance/deep/er/x.md") == "finance"
+    for sibling in ("finance-old/x.md", "financex/y.md", "financex.md", "finance.md", "Projects/finance/x.md"):
+        assert rules.scope_for(sibling) == "public", sibling
+    assert rules.scope_for("Journal/2026.md") == "journal"
+    assert rules.scope_for("journal/2026.MD") == "journal"
+    for other in ("Journal/2026.md/inside.md", "Journal/2026.mdx.md", "Journal/2026.md.md", "Journal/20260.md",
+                  "x/Journal/2026.md"):
+        assert rules.scope_for(other) == "public", other
 
 
 def test_scope_file_errors_do_not_crash(tmp_path):

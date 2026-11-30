@@ -31,12 +31,31 @@ prefix = "Finance/"
 scope = "finance"
 ```
 
-- The longest matching prefix wins, ignoring case and Unicode normalisation form. Notes that match no rule get
-  `default` (`public` when the key is missing).
+- `default` is required: it is the scope of every note outside the rules, and a file without it is refused. There
+  is no implicit default, so a file cannot make notes public by leaving a line out. Every run states it in the log
+  at `INFO`: `scope map: 1 rule(s); notes outside every rule get scope public`.
+- A prefix is a path from the vault root, written like a note path, in one of two forms:
+
+  | Form | Example | Matches |
+  |---|---|---|
+  | ends with `/` | `Finance/` | the folder and everything below it: `Finance/budget.md`, `Finance/2026/q1.md` |
+  | ends with `.md` (in any letter case) | `Finance/budget.md` | that one note |
+
+  Anything else is refused, with the position of the rule in the file and the form to use. `finance` without the
+  slash is refused because it would also match `finance-old/x.md` and `financex.md`; `./Finance/` and `Finance//`
+  are refused because no note path starts like that, and the notes they were written for would silently get
+  `default`. The same goes for a leading `/`, a `\`, a `.` or `..` segment, a `..` anywhere, a control character,
+  a space at the start or the end of the prefix, a name that starts with `.` (hidden files and folders are never
+  copied), and a prefix too long for any note path.
+- The longest matching prefix wins, ignoring letter case and Unicode normalisation form: `Finance/`, `finance/`
+  and `FINANCE/` are the same prefix. Because a folder prefix ends with `/`, it never matches a sibling whose
+  name only starts the same way.
+- A prefix may appear only once. Two rules that differ only by letter case or normalisation form are the same
+  prefix written twice, and the file is refused (also when both name the same scope): which of the two would win
+  is not something to guess.
 - Every scope named in the file must already exist (`SELECT mg.scope_add('finance', '...')` as the owner),
   otherwise the run stops before touching anything.
-- Unknown keys are errors, a rule has exactly `prefix` and `scope`, and a prefix may appear only once.
-- A prefix is relative to the vault root and uses `/`.
+- Unknown keys are errors, and a rule has exactly `prefix` and `scope`.
 
 `demo/scopes.toml` is the file of the demo.
 
@@ -49,20 +68,31 @@ Every regular file under the root whose name ends in `.md` (in any case), with:
 - its modification time;
 - its scope, from the scopes file.
 
+The folder is read through directory descriptors, never through paths. The root is opened once; each subfolder is
+opened relative to its parent's descriptor without following a link, and only if it is still the folder (same
+device and inode) that its parent's listing showed; each file is opened relative to its folder's descriptor in the
+same way and checked again once open. A folder or file that is swapped for a symbolic link between the listing and
+the open is therefore not followed: nothing behind a link, inside or outside the vault, is copied under the path
+of the link. Folders waiting to be read are kept as names, not as open descriptors, so a wide or deep vault needs
+three descriptors at most. The root itself is trusted: if `MG_VAULT_DIR` is a symbolic link it is followed once,
+at the start.
+
 Skipped and counted, never fatal:
 
 | Counter | What |
 |---|---|
 | `skipped_hidden` | files and folders whose name starts with `.` (`.git`, `.obsidian`, the writer's temporary files) |
-| `skipped_symlink` | symbolic links, to files or to folders: never followed |
+| `skipped_symlink` | symbolic links, to files or to folders: never followed, also when the link took the place of a real file or folder while the run was reading the vault |
+| `skipped_changed` | a file or folder that was replaced by something else than a link between its listing and its reading (another file under the same name, as when an editor saves by renaming; a folder that became a file). A file keeps its row and is copied by the next run; a folder makes the run incomplete (see Deletions) |
 | `skipped_too_large` | files over 1 MiB |
 | `skipped_not_text` | files that are not UTF-8 text, or contain a NUL character |
 | `skipped_bad_path` | paths the proposal table would refuse: control characters, `\`, `..`, longer than 500 characters, names that are not valid Unicode |
 | `skipped_duplicate_path` | a second spelling (NFC and NFD) of a name already copied |
 | `skipped_refused_by_db` | a note the database refused (the SQLSTATE is logged) |
 
-A file that is still there but skipped for its content (too large, not text, refused by the database) keeps the
-row it had: a file caught in the middle of a write does not vanish from the copy.
+A file that is still there but skipped for its content (too large, not text, refused by the database), or because
+it was replaced while the run was reading its folder (`skipped_changed`), keeps the row it had: a file caught in
+the middle of a write does not vanish from the copy.
 
 ## Rows that stay follow the current rules
 
@@ -79,8 +109,9 @@ If the database refuses such a change, the whole run fails with exit code 1 and 
 
 Notes whose file is gone are deleted from the database, but only after a complete walk:
 
-- if any folder or file could not be read, the run writes what it read, deletes nothing and exits 1 (the rows
-  that stay still get their current scope);
+- if any folder or file could not be read, or a folder was replaced by another folder or by a file while the run
+  was reading the vault, the run writes what it read, deletes nothing and exits 1 (the rows that stay still get
+  their current scope);
 - if the folder holds no notes at all while the database does, nothing is deleted and the run exits 1: an
   unmounted or wrong folder must not empty the database. Pass `--allow-empty` to empty it on purpose.
 
@@ -88,11 +119,14 @@ Notes whose file is gone are deleted from the database, but only after a complet
 
 ## Output and exit codes
 
-The log holds counts only:
+The log holds counts only, after one line that states the default scope in use:
 
-    sync finished: inserted=10 updated=0 unchanged=0 deleted=0 rescoped=0 skipped_hidden=2 skipped_symlink=0 skipped_too_large=0 skipped_not_text=0 skipped_bad_path=0 skipped_duplicate_path=0 skipped_refused_by_db=0 walk_errors=0
+    scope map: 1 rule(s); notes outside every rule get scope public
+    sync finished: inserted=10 updated=0 unchanged=0 deleted=0 rescoped=0 skipped_hidden=2 skipped_symlink=0 skipped_changed=0 skipped_too_large=0 skipped_not_text=0 skipped_bad_path=0 skipped_duplicate_path=0 skipped_refused_by_db=0 walk_errors=0
 
-Paths appear only at `DEBUG`. Note text, DSNs and database error messages never appear.
+Paths appear only at `DEBUG`, on one line each and with control, invisible and bidirectional characters shown as
+escapes (`\x1b`, `\u202e`): a file name cannot draw on the terminal or forge a log line. Note text, DSNs and
+database error messages never appear.
 
 | Exit code | Meaning |
 |---|---|

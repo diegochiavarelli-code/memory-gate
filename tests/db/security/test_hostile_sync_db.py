@@ -13,8 +13,8 @@ MAX = 64 * 1024
 def test_hostile_vault_syncs_cleanly(db, tmp_path):
     root = tmp_path / "vault"
     hostile.build_vault(root, tmp_path / "outside", MAX)
-    walk = walk_vault(root, ScopeMap(), MAX)
-    first = run_sync(db.dsn("sync"), root, ScopeMap(), max_bytes=MAX)
+    walk = walk_vault(root, ScopeMap(default="public"), MAX)
+    first = run_sync(db.dsn("sync"), root, ScopeMap(default="public"), max_bytes=MAX)
     assert first.exit_code == 0 and not first.failed, first.summary()
     refused = first.skipped["refused_by_db"]
     assert first.inserted == len(walk.notes) - refused and first.updated == first.deleted == 0
@@ -30,6 +30,6 @@ def test_hostile_vault_syncs_cleanly(db, tmp_path):
     assert db.one("bob", "SELECT count(*) FROM mg.readable_notes") == first.inserted
     assert not (tmp_path / "outside" / "nothing.md").exists()
 
-    second = run_sync(db.dsn("sync"), root, ScopeMap(), max_bytes=MAX)
+    second = run_sync(db.dsn("sync"), root, ScopeMap(default="public"), max_bytes=MAX)
     assert (second.inserted, second.updated, second.deleted) == (0, 0, 0)
     assert second.unchanged == first.inserted
