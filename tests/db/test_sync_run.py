@@ -284,3 +284,128 @@ def test_a_new_scope_rule_reaches_rows_whose_file_cannot_be_read(db, tmp_path):
     assert result.rescoped == 1 and _counts(result) == (0, 0, 1, 0)
     assert db.run("admin", _ROWS) == [("Deals/a.md", "finance", "# A\none"), ("Projects/b.md", "public", "# B\ntwo")]
     assert [r[0] for r in db.run("bob", "SELECT path FROM mg.readable_notes")] == ["Projects/b.md"]
+
+
+# ------------------------------------------------------------------- swaps while the run is reading the folder
+
+
+def _swap_after_listing(monkeypatch, folder: str, swap) -> list[bool]:
+    """Run `swap` once, right after the walk has listed `folder` ('' is the root) and before it opens anything
+    the listing showed (the same hook as tests/security/test_sync_hostile.py)."""
+    original = sync._listing
+    done: list[bool] = []
+
+    def listing(dir_fd, rel, walk):
+        listed = original(dir_fd, rel, walk)
+        if rel == folder and not done:
+            done.append(True)
+            swap()
+        return listed
+
+    monkeypatch.setattr(sync, "_listing", listing)
+    return done
+
+
+@pytest.mark.parametrize("target", ["reserved folder of the vault", "folder outside the vault"])
+def test_folder_swapped_for_a_link_during_the_run_copies_nothing_from_behind_it(db, tmp_path, monkeypatch, target):
+    """A public folder is replaced by a symbolic link after the run has listed it. Nothing behind the link reaches
+    the database under the public path, bob (public only) reads no reserved text, and the rest is copied."""
+    vault = tmp_path / "vault"
+    _write(vault, "Projects/a.md", "# A\none")
+    _write(vault, "Finance/budget.md", "# Budget\nzebrasecret")
+    _write(vault, "Welcome.md", "# Welcome\nhello")
+    _write(tmp_path, "outside/passwords.md", "# Outside\nzebrasecret")
+    assert _counts(run_sync(db.dsn("sync"), vault, SCOPES)) == (3, 0, 0, 0)
+    _write(vault, "Welcome.md", "# Welcome\nhello again")
+
+    def swap():
+        os.rename(vault / "Projects", tmp_path / "Projects.moved")
+        behind = vault / "Finance" if target.startswith("reserved") else tmp_path / "outside"
+        os.symlink(behind, vault / "Projects", target_is_directory=True)
+
+    done = _swap_after_listing(monkeypatch, "", swap)
+    result = run_sync(db.dsn("sync"), vault, SCOPES)
+    assert done and result.exit_code == 0, result.summary()
+    assert result.skipped["symlink"] == 1 and " skipped_symlink=1 " in result.summary()
+    # Welcome.md updated, Finance/budget.md unchanged, Projects/a.md deleted: its folder is a link now.
+    assert _counts(result) == (0, 1, 1, 1)
+    assert db.run("admin", "SELECT path, scope FROM mg.notes ORDER BY path") == [
+        ("Finance/budget.md", "finance"), ("Welcome.md", "public"),
+    ]
+    assert db.one("admin", "SELECT count(*) FROM mg.notes WHERE scope = 'public' AND strpos(content, %s) > 0",
+                  ("zebrasecret",)) == 0
+    assert [r[0] for r in db.run("bob", "SELECT path FROM mg.readable_notes")] == ["Welcome.md"]
+    assert db.run("bob", "SELECT path FROM mg.search('zebrasecret')") == []
+
+
+def test_folder_swapped_for_a_file_during_the_run_deletes_nothing(db, tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    _write(vault, "Projects/a.md", "# A\none")
+    _write(vault, "Welcome.md", "# Welcome\nhello")
+    assert _counts(run_sync(db.dsn("sync"), vault, SCOPES)) == (2, 0, 0, 0)
+    _write(vault, "New.md", "# New\nnew")
+
+    def swap():
+        os.rename(vault / "Projects", tmp_path / "Projects.moved")
+        (vault / "Projects").write_text("a file now\n", encoding="utf-8")
+
+    _swap_after_listing(monkeypatch, "", swap)
+    result = run_sync(db.dsn("sync"), vault, SCOPES)
+    assert result.skipped["changed"] == 1 and result.walk_errors == 1 and result.exit_code == 1
+    assert _counts(result) == (1, 0, 1, 0) and result.deletions_skipped == "incomplete walk"
+    assert [r[0] for r in db.run("admin", "SELECT path FROM mg.notes ORDER BY path")] == [
+        "New.md", "Projects/a.md", "Welcome.md",
+    ]
+    monkeypatch.undo()
+    after = run_sync(db.dsn("sync"), vault, SCOPES)  # the next run sees a file called Projects: the row goes
+    assert after.exit_code == 0 and after.deleted == 1
+
+
+def test_file_replaced_during_the_run_keeps_its_row_until_the_next_run(db, tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    _write(vault, "Projects/a.md", "# A\none")
+    assert _counts(run_sync(db.dsn("sync"), vault, SCOPES)) == (1, 0, 0, 0)
+
+    def swap():
+        _write(vault, "Projects/a.md.tmp", "# A\ntwo")
+        os.replace(vault / "Projects/a.md.tmp", vault / "Projects/a.md")
+
+    _swap_after_listing(monkeypatch, "Projects/", swap)
+    result = run_sync(db.dsn("sync"), vault, SCOPES)
+    assert result.skipped["changed"] == 1 and result.exit_code == 0 and _counts(result) == (0, 0, 0, 0)
+    assert db.run("admin", "SELECT path, content FROM mg.notes") == [("Projects/a.md", "# A\none")]
+    monkeypatch.undo()
+    assert _counts(run_sync(db.dsn("sync"), vault, SCOPES)) == (0, 1, 0, 0)
+    assert db.run("admin", "SELECT path, content FROM mg.notes") == [("Projects/a.md", "# A\ntwo")]
+
+
+# ------------------------------------------------------------------------------------- the default scope in use
+
+
+def test_every_run_states_the_default_scope_at_info(db, tmp_path, caplog):
+    _write(tmp_path, "a.md", "a")
+    with caplog.at_level(logging.INFO, logger="memory_gate.sync"):
+        assert sync.main([], {"MG_SYNC_DSN": db.dsn("sync"), "MG_VAULT_DIR": str(tmp_path),
+                              "MG_SCOPES_FILE": str(DEMO / "scopes.toml")}) == 0
+    lines = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert lines[0] == "scope map: 1 rule(s); notes outside every rule get scope public"
+    assert lines[-1].startswith("sync finished: ")
+
+    caplog.clear()
+    journal = parse_scope_map({"default": "journal"})
+    with caplog.at_level(logging.INFO, logger="memory_gate.sync"):
+        run_sync(db.dsn("sync"), tmp_path, journal, dry_run=True)
+    assert "scope map: 0 rule(s); notes outside every rule get scope journal" in caplog.text
+
+
+def test_hostile_names_in_debug_lines_of_a_run_are_neutralised(db, tmp_path, caplog):
+    """The lines of the run itself (inserted, deleted, rescoped) hold paths too: a valid note path may carry a bidi
+    override or a zero-width character, and a row to delete may have been written by other means."""
+    _write(tmp_path, "plan\u202egnp.md", "a")
+    db.add_note("gone\u200b\u202e.md", "old")
+    with caplog.at_level(logging.DEBUG, logger="memory_gate.sync"):
+        result = run_sync(db.dsn("sync"), tmp_path, SCOPES)
+    assert _counts(result) == (1, 0, 0, 1)
+    messages = [r.getMessage() for r in caplog.records]
+    assert "inserted: plan\\u202egnp.md" in messages and "deleted: gone\\u200b\\u202e.md" in messages
+    assert all(m.isprintable() for m in messages)
