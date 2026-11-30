@@ -232,6 +232,39 @@ def notifier(db):
 
 
 @pytest.fixture
+def login(db):
+    """Makes LOGIN roles for one test: login("label", *groups) creates one with those memberships, makes it known to
+    `db` under that label and returns its role name.
+
+    For memberships the standing consumers do not have (a scope that is not inherited, a role that is dropped in
+    the middle of the test). Like the notifier, these roles are not in MEMBERSHIPS, so the verifier tests do not
+    see them. What is left of them at the end of the test is dropped.
+    """
+    made: list[str] = []
+
+    def make(label: str, *groups: str) -> str:
+        role, password = f"mgt_{label}_{secrets.token_hex(4)}", secrets.token_urlsafe(24)
+        db.run("admin", sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(role), sql.Literal(password)))
+        for group in groups:
+            db.run("admin", sql.SQL("GRANT {} TO {}").format(sql.Identifier(group), sql.Identifier(role)))
+        db.cluster.logins[label] = (role, password)
+        made.append(label)
+        return role
+
+    try:
+        yield make
+    finally:
+        for label in reversed(made):
+            conn = db._conns.pop(label, None)
+            if conn is not None:
+                conn.close()
+            role, _ = db.cluster.logins.pop(label)
+            if db.one("admin", "SELECT count(*) FROM pg_roles WHERE rolname = %s", (role,)):
+                db.run("admin", sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+                db.run("admin", sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+@pytest.fixture
 def notes(db):
     """A small vault: two public notes, one finance note, one journal note."""
     db.add_note("Projects/roadmap.md", "Roadmap for the garden project: plant one tomato row in spring.", title="Roadmap")

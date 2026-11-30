@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import secrets
 import threading
 
 import psycopg2
 import pytest
+from psycopg2 import sql
 
 INSUFFICIENT_PRIVILEGE = "42501"
 NOT_FOUND = "MG404"
@@ -72,7 +74,7 @@ def test_outcome_row_created_pending_with_history(db):
 
 def test_auto_approve_goes_to_write_queue_decided_by_policy(db):
     db.run("admin", "INSERT INTO mg.policy_rules VALUES ('Journal/inbox/', 'auto_approve')")
-    pid = propose(db, target="Journal/inbox/idea.md")
+    pid = propose(db, target="Journal/inbox/idea.md")  # `proposer` reads no reserved scope: see the tests at the end
     assert db.run("admin", "SELECT decided_by FROM mg.outcomes WHERE proposal_id = %s", (pid,)) == [("policy",)]
     assert state(db, pid) == ("approved", "queued", 1)
     assert db.run("writer", "SELECT proposal_id, revision, target_path FROM mg.write_queue") == [
@@ -492,3 +494,270 @@ def test_my_proposals_reports_current_state(db):
     assert db.run("proposer", "SELECT id, decision, execution, revision FROM mg.my_proposals()") == [
         (pid, "approved", "written", 4)
     ]
+
+
+# ------------------------------------------- auto_approve: only for a proposer that reads nothing but `public`
+
+AUTO_RULE = "INSERT INTO mg.policy_rules VALUES ('Journal/inbox/', 'auto_approve')"
+AUTO_TARGET = "Journal/inbox/idea.md"
+BY_POLICY = ("approved", "queued", "policy")
+WAITS = ("pending", "none", None)
+
+
+def born(db, who, target=AUTO_TARGET):
+    """Proposes as `who` and returns (decision, execution, decided_by) of the outcome that was born."""
+    pid = propose(db, target=target, who=who)
+    return db.run("admin", "SELECT decision, execution, decided_by FROM mg.outcomes WHERE proposal_id = %s", (pid,))[0]
+
+
+def public_only(db, role):
+    return db.one("admin", "SELECT mg.public_only(%s)", (role,))
+
+
+def test_auto_approve_applies_to_a_proposer_that_reads_only_the_public_scope(db):
+    db.run("admin", AUTO_RULE)
+    assert born(db, "gate_bob") == BY_POLICY  # reader and proposer, member of mg_scope_public only
+    assert born(db, "proposer") == BY_POLICY  # proposer only: it reads no scope at all
+    assert public_only(db, db.role("gate_bob")) is True and public_only(db, db.role("proposer")) is True
+    assert db.one("writer", "SELECT count(*) FROM mg.write_queue") == 2
+    assert db.run("approver", "SELECT proposal_id FROM mg.approval_queue") == []
+    assert born(db, "gate_bob", target="Journal/other.md") == WAITS  # outside the prefix nothing has changed
+
+
+def test_auto_approve_does_not_apply_to_a_proposer_with_a_reserved_scope(db):
+    """gate_alice reads `finance`: text of that scope could travel in its proposal, so a person looks at it."""
+    db.run("admin", AUTO_RULE)
+    pid = propose(db, target=AUTO_TARGET, who="gate_alice")
+    assert state(db, pid) == ("pending", "none", 1)
+    assert db.run("admin", "SELECT decided_by, decided_at FROM mg.outcomes WHERE proposal_id = %s", (pid,)) == [
+        (None, None)]
+    assert history(db, pid) == [(1, "pending", "none", db.role("gate_alice"))]
+    assert db.run("writer", "SELECT proposal_id FROM mg.write_queue") == []
+    assert db.run("approver", "SELECT proposal_id, consumer FROM mg.approval_queue") == [(pid, db.role("gate_alice"))]
+    # The proposer sees what it sees of any proposal that waits: its own decision and execution, and no reason.
+    assert db.run("gate_alice", "SELECT id, decision, execution, revision, decided_at FROM mg.my_proposals()") == [
+        (pid, "pending", "none", 1, None)]
+    # A person decides, and from there it is an ordinary write.
+    assert decide(db, pid, "approved", 1) == 2
+    assert db.one("admin", "SELECT decided_by FROM mg.outcomes WHERE proposal_id = %s", (pid,)) == db.role("approver")
+    assert db.run("writer", "SELECT proposal_id, revision FROM mg.write_queue") == [(pid, 2)]
+
+
+def test_a_reserved_scope_that_is_not_inherited_or_comes_through_a_group_still_waits(db, login):
+    db.run("admin", AUTO_RULE)
+    quiet = login("quiet", "mg_reader", "mg_proposer", "mg_scope_public")
+    db.run("admin", sql.SQL("GRANT mg_scope_finance TO {} WITH INHERIT FALSE").format(sql.Identifier(quiet)))
+    assert db.one("admin", "SELECT pg_has_role(%s, 'mg_scope_finance', 'USAGE'), "
+                           "pg_has_role(%s, 'mg_scope_finance', 'MEMBER')", (quiet, quiet)) == (False, True)
+    assert db.one("quiet", "SELECT mg.can_read('finance')") is True  # it does read the scope: that is why it counts
+    assert public_only(db, quiet) is False and born(db, "quiet") == WAITS
+    # The approver's column asks in the same way: this author does read a finance note it proposes for.
+    db.add_note("Finance/budget.md", "Budget.", scope="finance")
+    pid = propose(db, target="Finance/budget.md", who="quiet")
+    assert (pid, "finance", True) in db.run("approver", LANDING.format("approval_queue"))
+
+    team = login("team")  # a role used as a group, itself a member of a reserved scope
+    db.run("admin", sql.SQL("GRANT mg_scope_journal TO {}").format(sql.Identifier(team)))
+    nested = login("nested", "mg_proposer", "mg_scope_public", team)
+    assert public_only(db, nested) is False and born(db, "nested") == WAITS
+
+    db.run("admin", sql.SQL("REVOKE mg_scope_finance FROM {}").format(sql.Identifier(quiet)))
+    assert public_only(db, quiet) is True and born(db, "quiet") == BY_POLICY  # asked again for every proposal
+
+
+def test_auto_approve_fails_closed_when_the_public_scope_is_absent_or_renamed(db):
+    db.run("admin", AUTO_RULE)
+    assert born(db, "gate_bob") == BY_POLICY
+    # The marker role renamed: the group is still there, under a name the schema does not know.
+    renamed = sql.Identifier(f"mg_scope_renamed_{secrets.token_hex(4)}")
+    db.run("admin", sql.SQL("ALTER ROLE mg_scope_public RENAME TO {}").format(renamed))
+    try:
+        assert born(db, "gate_bob") == WAITS and born(db, "proposer") == WAITS
+        assert public_only(db, db.role("gate_bob")) is False
+    finally:
+        db.run("admin", sql.SQL("ALTER ROLE {} RENAME TO mg_scope_public").format(renamed))
+    assert born(db, "gate_bob") == BY_POLICY
+    # The row of the scope renamed, then gone (possible while no note is in it).
+    db.run("admin", "UPDATE mg.scopes SET name = 'open' WHERE name = 'public'")
+    assert born(db, "gate_bob") == WAITS and born(db, "proposer") == WAITS
+    db.run("admin", "DELETE FROM mg.scopes WHERE name = 'open'")
+    assert born(db, "gate_bob") == WAITS and public_only(db, db.role("gate_bob")) is False
+    db.apply_schema()  # registers `public` again
+    assert born(db, "gate_bob") == BY_POLICY
+
+
+def test_forbidden_still_wins_over_auto_approve_for_every_proposer(db, raises_pg):
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES ('Journal/inbox/', 'auto_approve'), "
+                    "('Journal/inbox/locked/', 'forbidden')")
+    for who in ("gate_bob", "gate_alice", "proposer"):
+        with raises_pg("MG403"):
+            propose(db, target="Journal/inbox/locked/idea.md", who=who)
+    assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 0
+    assert db.one("admin", "SELECT count(*) FROM mg.outcomes") == 0
+
+
+def test_the_daily_cap_still_applies_under_auto_approve(db, raises_pg):
+    db.run("admin", AUTO_RULE)
+    db.run("admin", "UPDATE mg.settings SET value = '2' WHERE key = 'daily_proposal_cap'")
+    for who, expected in (("gate_bob", BY_POLICY), ("gate_alice", WAITS)):
+        assert born(db, who) == expected and born(db, who) == expected
+        with raises_pg("MG429"):
+            propose(db, target=AUTO_TARGET, who=who)
+    assert db.one("admin", "SELECT count(*) FROM mg.outcomes") == 4
+
+
+def test_public_only_is_false_in_every_doubt(db, login):
+    assert public_only(db, db.role("gate_alice")) is False
+    assert public_only(db, None) is False
+    assert public_only(db, f"mgt_nobody_{secrets.token_hex(4)}") is False  # no such role: false, not an error
+    assert public_only(db, db.one("admin", "SELECT session_user")) is False  # a superuser is a member of every role
+    # Roles that read mg.notes past the scopes: every row, or the key columns of every row.
+    assert public_only(db, login("readall", "mg_proposer", "mg_scope_public", "pg_read_all_data")) is False
+    assert public_only(db, db.role("sync")) is False
+    # A proposal recorded for a role that does not exist (only the owner can insert one) waits; nothing raises.
+    db.run("admin", AUTO_RULE)
+    db.run("admin", "INSERT INTO mg.proposals (consumer, body, target_path) VALUES ('mgt_no_such_role', 'x', %s)",
+           (AUTO_TARGET,))
+    assert db.run("admin", "SELECT decision, execution, decided_by FROM mg.outcomes") == [WAITS]
+
+
+def test_public_only_is_a_pinned_invoker_function_that_only_the_owner_may_call(db, raises_pg):
+    signature = "mg.public_only(text)"
+    assert db.run("admin", "SELECT prosecdef, provolatile::text, proconfig FROM pg_proc WHERE oid = %s::regprocedure",
+                  (signature,)) == [(False, "s", ["search_path=pg_catalog, mg, pg_temp"])]
+    assert db.one("admin", "SELECT has_function_privilege('public', %s, 'EXECUTE')", (signature,)) is False
+    for who in ("proposer", "gate_alice", "bob", "approver", "writer", "sync"):
+        assert db.one("admin", "SELECT has_function_privilege(%s, %s, 'EXECUTE')", (db.role(who), signature)) is False
+        with raises_pg(INSUFFICIENT_PRIVILEGE):
+            db.run(who, "SELECT mg.public_only(session_user)")
+
+
+# ------------------------------- the approver's queue: where a proposal lands, and whether its author reads it
+
+LANDING = "SELECT proposal_id, target_scope, consumer_reads_target FROM mg.{} ORDER BY proposal_id"
+QUEUE_VIEWS = ("approval_queue", "approved_unwritten")
+
+
+def test_the_approver_sees_where_a_proposal_lands_and_whether_its_author_reads_it(notes):
+    db = notes
+    cases = [
+        ("gate_alice", "Finance/budget.md", ("finance", True)),  # an existing note in a scope its author reads
+        ("gate_bob", "Finance/budget.md", ("finance", False)),  # ... and in one it does not: approving tells it things
+        ("gate_bob", "Projects/roadmap.md", ("public", True)),
+        ("proposer", "Projects/roadmap.md", ("public", False)),  # it may only propose: it reads not even `public`
+        ("gate_alice", "Journal/day-one.md", ("journal", False)),
+        ("gate_bob", "Projects/new-note.md", (None, None)),  # a new path: no note, or one not synced yet
+    ]
+    ids = [propose(db, target=target, who=who) for who, target, _ in cases]
+    expected = [(pid, *landing) for pid, (_, _, landing) in zip(ids, cases)]
+    assert db.run("approver", LANDING.format("approval_queue")) == expected
+    assert db.run("approver", LANDING.format("approved_unwritten")) == []
+    for pid in ids:
+        decide(db, pid, "approved", 1)
+    assert db.run("approver", LANDING.format("approval_queue")) == []
+    assert db.run("approver", LANDING.format("approved_unwritten")) == expected
+    # The answer follows the memberships and the notes of the moment the approver looks.
+    db.run("admin", sql.SQL("GRANT mg_scope_journal TO {}").format(sql.Identifier(db.role("gate_alice"))))
+    db.run("admin", "UPDATE mg.notes SET scope = 'finance' WHERE path = 'Projects/roadmap.md'")
+    try:
+        assert [row[1:] for row in db.run("approver", LANDING.format("approved_unwritten"))] == [
+            ("finance", True), ("finance", False), ("finance", False), ("finance", False), ("journal", True),
+            (None, None)]
+    finally:
+        db.run("admin", sql.SQL("REVOKE mg_scope_journal FROM {}").format(sql.Identifier(db.role("gate_alice"))))
+
+
+def test_the_target_note_is_found_by_its_exact_path_compared_in_nfc(notes):
+    db = notes
+    composed, decomposed = "Projects/caf" + chr(0xE9) + ".md", "Projects/cafe" + chr(0x301) + ".md"
+    db.add_note(composed, "Coffee.", scope="finance")  # paths in mg.notes are NFC
+    cases = [
+        (composed, ("finance", False)),
+        (decomposed, ("finance", False)),  # the writer writes to the NFC form, so this is the same note
+        ("finance/BUDGET.md", (None, None)),  # another letter case: no row, shown like a new note
+        ("projects/roadmap.md", (None, None)),
+        ("Projects/roadmap.md", ("public", True)),
+    ]
+    ids = [propose(db, target=target, who="gate_bob") for target, _ in cases]
+    assert db.run("approver", LANDING.format("approval_queue")) == [
+        (pid, *landing) for pid, (_, landing) in zip(ids, cases)]
+
+
+def test_a_proposer_dropped_after_proposing_shows_as_unknown_and_raises_nothing(notes, login):
+    db = notes
+    gone = login("gone", "mg_proposer", "mg_scope_public", "mg_scope_finance")
+    waiting = propose(db, target="Finance/budget.md", who="gone")
+    new = propose(db, target="Projects/new-note.md", who="gone")
+    approved = propose(db, target="Projects/roadmap.md", who="gone")
+    decide(db, approved, "approved", 1)
+    assert db.run("approver", LANDING.format("approval_queue")) == [(waiting, "finance", True), (new, None, None)]
+    assert db.run("approver", LANDING.format("approved_unwritten")) == [(approved, "public", True)]
+
+    db._conns.pop("gone").close()
+    db.run("admin", sql.SQL("DROP ROLE {}").format(sql.Identifier(gone)))
+    with_consumer = "SELECT proposal_id, consumer, target_scope, consumer_reads_target FROM mg.{} ORDER BY proposal_id"
+    assert db.run("approver", with_consumer.format("approval_queue")) == [
+        (waiting, gone, "finance", None), (new, gone, None, None)]
+    assert db.run("approver", with_consumer.format("approved_unwritten")) == [(approved, gone, "public", None)]
+    # Every way of asking, also one that puts the new column in a condition: the planner has nothing to reorder.
+    for view in QUEUE_VIEWS:
+        assert db.run("approver", f"SELECT proposal_id FROM mg.{view} WHERE consumer_reads_target") == []
+        assert len(db.run("approver", f"SELECT * FROM mg.{view} WHERE consumer_reads_target IS NULL")) in (1, 2)
+    assert decide(db, waiting, "rejected", 1) == 2  # and the approver can still decide
+
+
+def test_a_scope_whose_marker_role_is_missing_is_read_by_nobody(db):
+    ghost = f"ghost{secrets.token_hex(3)}"
+    db.run("admin", "INSERT INTO mg.scopes (name) VALUES (%s)", (ghost,))  # by hand: mg.scope_add makes the role
+    assert db.one("admin", "SELECT count(*) FROM pg_roles WHERE rolname = %s", (f"mg_scope_{ghost}",)) == 0
+    db.add_note("Ghost/note.md", "Nobody reads this.", scope=ghost)
+    pid = propose(db, target="Ghost/note.md", who="gate_alice")
+    assert db.run("approver", LANDING.format("approval_queue")) == [(pid, ghost, False)]
+    assert public_only(db, db.role("gate_bob")) is True  # a scope nobody can be a member of takes nothing away
+
+
+def test_the_two_columns_are_the_last_ones_and_need_no_privilege_on_the_notes(notes, raises_pg):
+    db = notes
+    before = {
+        "approval_queue": ["proposal_id", "revision", "created_at", "consumer", "target_path", "body", "source",
+                           "base_hash"],
+        "approved_unwritten": ["proposal_id", "revision", "execution", "decided_by", "decided_at", "claimed_by",
+                               "claimed_at", "failure_reason", "consumer", "target_path", "body"],
+    }
+    for view in QUEUE_VIEWS:
+        columns = db.run("admin", "SELECT attname, atttypid::regtype::text FROM pg_attribute "
+                                  "WHERE attrelid = %s::regclass AND attnum > 0 ORDER BY attnum", (f"mg.{view}",))
+        assert [name for name, _ in columns[:-2]] == before[view]
+        assert columns[-2:] == [("target_scope", "text"), ("consumer_reads_target", "boolean")]
+        assert db.one("admin", "SELECT reloptions FROM pg_class WHERE oid = %s::regclass", (f"mg.{view}",)) == [
+            "security_barrier=true"]
+    approver = db.role("approver")
+    assert db.one("admin", "SELECT has_any_column_privilege(%s, 'mg.notes', 'SELECT')", (approver,)) is False
+    with raises_pg(INSUFFICIENT_PRIVILEGE):
+        db.run("approver", "SELECT scope FROM mg.notes")
+    pid = propose(db, target="Finance/budget.md", who="gate_bob")
+    assert db.run("approver", LANDING.format("approval_queue")) == [(pid, "finance", False)]
+
+
+def test_the_wider_views_replace_those_of_an_earlier_schema_in_place(notes):
+    """An upgrade: CREATE OR REPLACE VIEW over the views as they were before the two columns, grants kept."""
+    db = notes
+    db.run("admin", """
+        DROP VIEW mg.approval_queue, mg.approved_unwritten;
+        CREATE VIEW mg.approval_queue WITH (security_barrier = true) AS
+        SELECT p.id AS proposal_id, o.revision, p.created_at, p.consumer, p.target_path, p.body, p.source, p.base_hash
+          FROM mg.proposals p JOIN mg.outcomes o ON o.proposal_id = p.id
+         WHERE o.decision = 'pending';
+        CREATE VIEW mg.approved_unwritten WITH (security_barrier = true) AS
+        SELECT p.id AS proposal_id, o.revision, o.execution, o.decided_by, o.decided_at, o.claimed_by, o.claimed_at,
+               o.failure_reason, p.consumer, p.target_path, p.body
+          FROM mg.proposals p JOIN mg.outcomes o ON o.proposal_id = p.id
+         WHERE o.decision = 'approved' AND o.execution IN ('queued', 'writing', 'failed');
+        GRANT SELECT ON mg.approval_queue, mg.approved_unwritten TO mg_approver;
+    """)
+    first, second = propose(db, target="Finance/budget.md", who="gate_bob"), propose(db, who="gate_bob")
+    decide(db, second, "approved", 1)
+    assert len(db.run("approver", "SELECT * FROM mg.approval_queue")[0]) == 8
+    db.apply_schema()
+    assert db.run("approver", LANDING.format("approval_queue")) == [(first, "finance", False)]
+    assert db.run("approver", LANDING.format("approved_unwritten")) == [(second, "public", True)]

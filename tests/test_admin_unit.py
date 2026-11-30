@@ -58,14 +58,38 @@ def test_scopes_always_include_public_unless_asked_not_to():
 
 
 def test_policy_prefixes():
-    for prefix in ("Finance/", "a", "Journal/assistant-log/", "x" * 500, "caf" + chr(0xE9) + "/", "a'; DROP x; --",
-                   "Finance/" + ZERO_WIDTH):
+    # A folder (it ends with "/") or one note (it ends with ".md", in any letter case).
+    for prefix in ("Finance/", "a/", "Journal/assistant-log/", "x" * 499 + "/", "caf" + chr(0xE9) + "/",
+                   "a'; DROP x; --/", "Fin" + ZERO_WIDTH + "ance/", "MEMORY_POLICY.md", "Notes/Read me.MD", "x.Md",
+                   ".md", "a.md/", ".hidden/"):
         assert admin.check_policy_prefix(prefix) == prefix
-    for prefix in ("", "/abs/", "x" * 501, "a/../b", "a\\b", "a\nb", "a\x00b", "a\x1b[0m", "a" + LINE_SEPARATOR,
-                   "a" + chr(0xD800), None):
+        assert admin.check_policy_prefix(prefix, removing=True) == prefix
+    for prefix in ("", "/abs/", "x" * 501, "a/../b/", "a..b/", "a\\b/", "a\nb/", "a\x00b/", "a\x1b[0m/",
+                   "a" + LINE_SEPARATOR + "/", "a" + chr(0xD800) + "/", None):
+        for removing in (False, True):
+            with pytest.raises(admin.AdminRefused) as info:
+                admin.check_policy_prefix(prefix, removing=removing)
+            assert str(info.value).startswith("invalid prefix")
+
+
+def test_a_policy_prefix_must_be_a_folder_or_a_note_and_the_message_says_how_to_write_it():
+    """A rule covers every path that starts with its text: `inbox` would also cover `inbox-private/`."""
+    for prefix in ("a", "Finance", "Projects/plans", "x" * 500, "a.txt", "a.mdx", "a.md ", "Finance/" + ZERO_WIDTH,
+                   "Journal/" + OWNER.replace("//", "/")):
         with pytest.raises(admin.AdminRefused) as info:
             admin.check_policy_prefix(prefix)
-        assert str(info.value).startswith("invalid prefix")
+        message = str(info.value)
+        assert message.startswith("invalid prefix: end it with '/' for a folder")
+        assert "'.md' for one note" in message and "inbox-private/" in message
+        assert len(prefix) < 4 or prefix not in message  # as everywhere: the value is not repeated
+    for prefix in ("a//", "a//b/", "./a/", "a/./b/", ".//", "Journal/" + OWNER + "/"):
+        with pytest.raises(admin.AdminRefused) as info:
+            admin.check_policy_prefix(prefix)
+        assert str(info.value).startswith("invalid prefix: it has an empty or '.' segment")
+        assert len(prefix) < 6 or prefix not in str(info.value)
+    # Removing is not held to the shape: a rule stored before the database asked for it must be removable by name.
+    for prefix in ("a", "Finance", "Journal/log", "a//", "./a/"):
+        assert admin.check_policy_prefix(prefix, removing=True) == prefix
 
 
 def test_host_and_port():

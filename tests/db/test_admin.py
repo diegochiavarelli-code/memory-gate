@@ -940,16 +940,16 @@ def test_policy_set_list_and_unset(owned):
 
 
 def test_hostile_policy_prefixes_are_stored_as_data_or_refused(owned):
-    injections = ["'; DROP TABLE mg.notes; --", "x', 'auto_approve'); DELETE FROM mg.policy_rules; --",
-                  "%s %(name)s {} $1", "Finance/\u202egnp.md", 'a"b']
+    injections = ["'; DROP TABLE mg.notes; --/", "x', 'auto_approve'); DELETE FROM mg.policy_rules; --/",
+                  "%s %(name)s {} $1/", "Finance/\u202egnp.md", 'a"b/']
     for prefix in injections:
         owned.ok("policy", "set", prefix, "forbidden")
     assert sorted(r[0] for r in owned.sql("SELECT path_prefix FROM mg.policy_rules")) == sorted(injections)
     assert owned.sql("SELECT count(*) FROM mg.notes") == [(0,)]
     listed = owned.ok("policy", "list").text
     assert "Finance/\\u202egnp.md" in listed and "\u202e" not in listed
-    result = owned.ok("policy", "set", "Finance/\u200b", "forbidden")
-    assert "Finance/\\u200b -> forbidden" in result.out[0] and "\u200b" not in result.text
+    result = owned.ok("policy", "set", "Fin\u200bance/", "forbidden")
+    assert "Fin\\u200bance/ -> forbidden" in result.out[0] and "\u200b" not in result.text
     assert result.out[1].startswith("NOTE: the prefix holds 1 invisible or unusual character(s)")
 
     before = owned.sql("SELECT path_prefix, category FROM mg.policy_rules ORDER BY 1")
@@ -957,7 +957,53 @@ def test_hostile_policy_prefixes_are_stored_as_data_or_refused(owned):
         result = owned.run("policy", "set", prefix, "forbidden")
         assert result.code == 2 and "invalid prefix" in result.err, prefix
         assert owned.run("policy", "unset", prefix).code == 2
+    # Neither a folder nor a note: refused before the database is asked, with the way to write it.
+    for prefix in ("Journal/log", "Finance", "Finance/\u200b", "notes.txt", "A//", "./A/"):
+        result = owned.run("policy", "set", prefix, "auto_approve")
+        assert result.code == 2 and "invalid prefix" in result.err, prefix
+        assert "sqlstate" not in owned.caplog.text
     for category in ("auto", "AUTO_APPROVE", "forbidden; DROP TABLE mg.notes", ""):
         result = owned.run("policy", "set", "A/", category)
         assert result.code == 2 and "invalid CATEGORY: one of needs_approval, auto_approve, forbidden" in result.err
     assert owned.sql("SELECT path_prefix, category FROM mg.policy_rules ORDER BY 1") == before
+
+
+def test_a_prefix_without_its_ending_is_refused_with_the_way_to_write_it(owned):
+    result = owned.run("policy", "set", "Journal/log", "auto_approve")
+    assert result.code == 2 and owned.sql("SELECT count(*) FROM mg.policy_rules") == [(0,)]
+    assert "invalid prefix: end it with '/' for a folder and everything below it (Journal/log/), or with '.md' for " \
+           "one note (Journal/log.md)" in result.err
+    owned.ok("policy", "set", "Journal/log/", "auto_approve")
+    owned.ok("policy", "set", "Journal/log.md", "forbidden")
+    owned.ok("policy", "set", "Journal/Log.MD", "forbidden")
+    assert {r[0] for r in owned.sql("SELECT path_prefix FROM mg.policy_rules")} == {
+        "Journal/Log.MD", "Journal/log.md", "Journal/log/"}
+    # What the command lets through the database accepts, and what the database refuses the command refused first.
+    for prefix in ("inbox", "a//", "a/./b/"):
+        with pytest.raises(psycopg2.Error) as info:
+            owned.as_owner("INSERT INTO mg.policy_rules VALUES (%s, 'forbidden')", (prefix,))
+        assert info.value.pgcode == "23514" and owned.run("policy", "set", prefix, "forbidden").code == 2
+
+
+def test_a_rule_stored_before_the_shape_was_asked_stops_schema_apply_until_the_owner_rewrites_it(owned):
+    """An upgrade over a rule such as `inbox`: the schema is not applied and the rule is not touched. The owner
+    removes it with the command, which must therefore still accept its name, and adds what was meant."""
+    owned.as_owner("ALTER TABLE mg.policy_rules DROP CONSTRAINT policy_rules_path_prefix_shape")
+    owned.as_owner("INSERT INTO mg.policy_rules VALUES ('inbox', 'auto_approve'), ('Finance/', 'forbidden')")
+    result = owned.run("schema", "apply")
+    assert result.code == 1 and result.out == ["applied 001_core.sql"]
+    assert "002_proposals.sql was not applied (rolled back)" in result.err
+    assert "sqlstate=23514" in owned.caplog.text
+    assert owned.sql("SELECT path_prefix, category FROM mg.policy_rules ORDER BY 1") == [
+        ("Finance/", "forbidden"), ("inbox", "auto_approve")]
+    assert [line.split() for line in owned.ok("policy", "list").out[1:3]] == [["Finance/", "forbidden"],
+                                                                             ["inbox", "auto_approve"]]
+
+    assert owned.ok("policy", "unset", "inbox").out[0].startswith("policy: inbox removed (was auto_approve)")
+    owned.ok("policy", "set", "inbox/", "auto_approve")
+    applied = owned.ok("schema", "apply")
+    assert "applied 002_proposals.sql" in applied.out and "re-applied" in applied.text
+    assert owned.sql("SELECT convalidated FROM pg_constraint WHERE conname = 'policy_rules_path_prefix_shape'") == [
+        (True,)]
+    assert owned.as_owner("SELECT mg.category('inbox-private/x.md'), mg.category('inbox/x.md')") == [
+        ("needs_approval", "auto_approve")]

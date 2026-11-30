@@ -62,6 +62,43 @@ New scope: `SELECT mg.scope_add('finance', 'Money notes');` then `GRANT mg_scope
 Path policy: rows in `mg.policy_rules` (`needs_approval`, `auto_approve`, `forbidden`); the longest matching
 prefix wins, ignoring case and Unicode normalisation form. No match means `needs_approval`.
 
+A prefix names a folder or one note, never a raw string: it ends with `/` (`Journal/log/`: the folder and
+everything below it) or with `.md` in any letter case (`MEMORY_POLICY.md`), and has the shape of the start of a
+target path (relative, no `..`, no backslash, no control character, no empty or `.` segment). A rule covers every
+path that starts with its text, so `inbox` would also cover `inbox-private/x.md`; for the same reason a note rule
+also covers a path that goes on after it (`Log.md.old.md`). The constraint `policy_rules_path_prefix_shape`
+refuses anything else, and `memory-gate-admin policy set` refuses it first.
+
+Upgrading a database that holds a rule of another shape: `002_proposals.sql` stops with an error that names the
+rules (up to ten; a character outside printable ASCII is shown as `?`) and rolls back. No rule is rewritten for
+you, because turning `inbox` into `inbox/` would change what is forbidden, or written without a person, behind
+your back. Remove each rule and add it again in the form you mean (`memory-gate-admin policy unset inbox`, then
+`policy set inbox/ ...`, or `DELETE` and `INSERT`), and apply again. `memory-gate-admin schema apply` shows the
+SQLSTATE of that error (`23514`), not its text: `memory-gate-admin policy list` shows the rules.
+
+`auto_approve` is for proposers that read nothing but `public`. A proposal under an `auto_approve` prefix is
+approved by the policy (`decided_by = 'policy'`) only when `mg.public_only()` is true for its consumer: the role
+exists, the scope `public` is registered and has its marker role, the role is a member of no other registered
+scope (as `mg.can_read` asks: indirect and `WITH INHERIT FALSE` memberships count), and it has no `SELECT` of its
+own on `mg.notes`. Every other proposal under such a prefix is born `pending` and waits for a person, exactly as
+under `needs_approval`: a consumer that reads a reserved scope could carry its text into a note everybody reads.
+The check is made when the proposal is made; the proposer sees `pending`, as for any proposal that waits.
+
+## What the approver sees about the target
+
+`mg.approval_queue` and `mg.approved_unwritten` end with two columns:
+
+| Column | Meaning |
+|---|---|
+| `target_scope` | the scope of the note at `target_path` in `mg.notes`; `NULL` when there is no such note (a new note, or one not synced yet) |
+| `consumer_reads_target` | whether the proposing role is a member of that scope's marker role; `NULL` when `target_scope` is `NULL` or the role no longer exists; `false` when the scope has no marker role |
+
+`false` deserves a second look: approving tells the author, through `written` or `failed` in its own list, that
+the note exists and, when it sent a `base_hash`, whether it guessed the content (D1). The note is found by its
+exact path, compared in NFC as the writer does. A target that differs from a note's path in letter case only
+matches nothing and shows `NULL`; the writer refuses it (`other_spelling`) when the vault holds the path only
+under the other spelling. Both columns reflect the notes and the memberships of the moment the view is read.
+
 Settings, in `mg.settings` (owner only):
 
 | Key | Default | Meaning |

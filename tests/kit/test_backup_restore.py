@@ -167,9 +167,15 @@ def backed_up(cluster, docker, tmp_path_factory):
         db.add_note("Finance/budget.md", "Budget: twelve units for seeds.\n", scope="finance")
         db.add_note("Journal/day-one.md", "Dear journal.\n", scope="journal")
         db.run("admin", "INSERT INTO mg.policy_rules VALUES ('Finance/', 'forbidden'), ('Journal/log/', 'auto_approve')")
-        ids = [db.one("gate_alice", "SELECT mg.propose(%s, %s)", (f"proposal text {i}\nsecond line", target))
-               for i, target in enumerate(["Projects/plan.md", "Projects/new.md", "Projects/plan.md",
-                                           "Projects/other.md", "Journal/log/2026-01-10.md"])]
+        # Four proposals of gate_alice, which reads `finance` too, and under the auto_approve prefix one of gate_bob,
+        # which reads nothing but `public`: the only kind of proposer the policy decides for. So the backup holds
+        # every state, the one decided by `policy` included (the same proposal from gate_alice would be pending).
+        proposals = [("gate_alice", "Projects/plan.md"), ("gate_alice", "Projects/new.md"),
+                     ("gate_alice", "Projects/plan.md"), ("gate_alice", "Projects/other.md"),
+                     ("gate_bob", "Journal/log/2026-01-10.md")]
+        ids = [db.one(who, "SELECT mg.propose(%s, %s)", (f"proposal text {i}\nsecond line", target))
+               for i, (who, target) in enumerate(proposals)]
+        assert db.one("admin", "SELECT decided_by FROM mg.outcomes WHERE proposal_id = %s", (ids[4],)) == "policy"
         db.one("approver", "SELECT mg.decide(%s, 'approved', 1)", (ids[0],))
         db.one("writer", "SELECT mg.claim(%s, 2)", (ids[0],))
         db.one("writer", "SELECT mg.mark_written(%s, 3, 'sha256:abc')", (ids[0],))

@@ -114,6 +114,11 @@ def test_the_rules_behave_as_the_document_says(db, raises_pg):
         "admin", "SELECT proposal_id, decision, execution, decided_by FROM mg.outcomes"))
     assert states[waiting] == ("pending", "none", None)
     assert states[logged] == ("approved", "queued", "policy")
+    # The policy decides only for a proposer that reads nothing but `public`, as gate_bob does. The same proposal
+    # from gate_alice, which reads `finance` too, waits for a person like any other.
+    careful = db.one("gate_alice", "SELECT mg.propose('text', 'Journal/assistant-log/2026-01-10.md')")
+    assert db.run("admin", "SELECT decision, execution, decided_by FROM mg.outcomes WHERE proposal_id = %s",
+                  (careful,)) == [("pending", "none", None)]
 
 
 def test_every_statement_is_one_the_owner_role_alone_can_run(db, raises_pg):

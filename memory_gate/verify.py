@@ -151,7 +151,7 @@ FORBIDDEN_FUNCTIONS = (
     "mg.decide(bigint,text,integer)", "mg.requeue(bigint,integer)", "mg.release_stale(bigint,integer)",
     "mg.claim(bigint,integer)", "mg.mark_written(bigint,integer,text)", "mg.mark_failed(bigint,integer,text)",
     f"mg.upsert_note(text,text,text,text,{_TS})", "mg.scope_add(text,text)", "mg.category(text)",
-    "mg.pending_summary(integer)",
+    "mg.public_only(text)", "mg.pending_summary(integer)",
 )
 PROPOSE_FUNCTIONS = ("mg.propose(text,text,text,text,text)", "mg.my_proposals(integer)")
 INSUFFICIENT_PRIVILEGE = "42501"

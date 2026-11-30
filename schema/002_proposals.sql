@@ -5,6 +5,7 @@
 -- always session_user (the authenticated login role), never a parameter.
 -- Guards enforced by the database:
 --   * target_path shape (CHECK constraints) and forbidden prefixes (trigger, also for direct owner inserts);
+--   * a policy rule names a folder ('Name/') or one note ('Name.md'), never a raw string (CHECK constraint);
 --   * at most settings.daily_proposal_cap proposals per consumer in the last 24 hours (trigger, serialized per
 --     consumer with an advisory lock so concurrent calls cannot overshoot);
 --   * idempotency: the same (consumer, idempotency_key) always returns the first proposal's id;
@@ -51,7 +52,69 @@ CREATE TABLE IF NOT EXISTS mg.policy_rules (
 );
 COMMENT ON TABLE mg.policy_rules IS
   'Path prefix rules for proposals: needs_approval (default), auto_approve, forbidden. Longest prefix wins. '
+  'A prefix is a folder (it ends with /) or one note (it ends with .md). '
   'Matching ignores Unicode normalization form, and letter case as far as lower() of this database goes.';
+
+-- Prefix shape, re-applied on every run. mg.category matches with starts_with, so a rule covers every path that
+-- begins with its text: written as 'inbox' it also covered 'inbox-private/x.md', and as an auto_approve rule it
+-- let writes to a sibling folder skip the person. A rule therefore names
+--   * a folder, ending with '/': the folder and everything below it; or
+--   * one note, ending with '.md' in any letter case. The match stays a prefix match: 'Log.md' also covers a path
+--     that goes on after it ('Log.md.old.md', 'Log.md/x.md');
+-- and has the shape of the start of a target path: relative (a leading '/' is an empty first segment), no '..'
+-- anywhere, no control characters (the class of proposals_target_path_shape), no backslash, no empty or '.'
+-- segment. No target path can contain any of these, so such a rule could only mislead who reads the table.
+-- Added NOT VALID and validated below, after the rows already in the table have been looked at.
+ALTER TABLE mg.policy_rules DROP CONSTRAINT IF EXISTS policy_rules_path_prefix_shape;
+ALTER TABLE mg.policy_rules ADD CONSTRAINT policy_rules_path_prefix_shape CHECK (
+    position('..' IN path_prefix) = 0
+    AND path_prefix !~ '[\x01-\x1f\x7f-\x9f\u2028\u2029]'  -- regex escapes, no literal characters
+    AND position(E'\\' IN path_prefix) = 0
+    AND path_prefix !~ '(^|/)\.?/'       -- no empty or '.' segment, which also means no leading '/'
+    AND path_prefix ~ '(/|\.[mM][dD])$'  -- a folder, or one note
+) NOT VALID;
+
+-- Rules that are already in the table are checked, never rewritten. Turning 'inbox' into 'inbox/' would be a
+-- guess: the owner may have meant the note 'inbox.md', or have relied on the rule covering 'inbox-private/' too.
+-- A guess would change what is forbidden, and what is written without a person, behind the owner's back. So a
+-- rule of another shape stops this file, which rolls back whole, with a message that names the rules; the owner
+-- removes each one, adds it again in the form that was meant, and applies the schema again.
+DO $$
+DECLARE
+  v_check text;
+  v_count bigint;
+  v_shown text;
+BEGIN
+  -- The expression of the constraint, read back from the catalog: one definition, not a copy that could drift.
+  SELECT pg_get_expr(c.conbin, c.conrelid) INTO STRICT v_check
+    FROM pg_catalog.pg_constraint c
+   WHERE c.conrelid = 'mg.policy_rules'::regclass AND c.conname = 'policy_rules_path_prefix_shape';
+  -- At most ten rules, 60 characters each, and '?' for every character outside printable ASCII: a stored prefix
+  -- may hold anything, and this text is printed on the owner's terminal.
+  EXECUTE format(
+    $q$SELECT count(*),
+              string_agg(quote_literal(regexp_replace(left(b.path_prefix, 60), '[^ -~]', '?', 'g')) || ' ('
+                         || b.category || ')', ', ' ORDER BY b.path_prefix) FILTER (WHERE b.n <= 10)
+         FROM (SELECT r.path_prefix, r.category, row_number() OVER (ORDER BY r.path_prefix) AS n
+                 FROM mg.policy_rules r
+                WHERE (%s) IS NOT TRUE) b$q$, v_check)
+    INTO v_count, v_shown;
+  IF v_count > 0 THEN
+    RAISE EXCEPTION 'mg.policy_rules: % rule(s) name neither a folder nor a note: %',
+      v_count, v_shown || CASE WHEN v_count > 10 THEN ', ...' ELSE '' END
+      USING ERRCODE = 'check_violation',
+            DETAIL = 'A rule covers every target path that starts with its text, so a prefix must end with ''/'' '
+                     '(a folder and everything below it) or with ''.md'' (one note), and hold no empty, ''.'' or '
+                     '''..'' segment, no backslash and no control character. Above, ''?'' stands for a character '
+                     'outside printable ASCII.',
+            HINT = 'Nothing was changed, and no rule is rewritten for you: its meaning is yours to decide. Remove '
+                   'each rule named above and add it again in the form you mean (for a folder, ''inbox'' becomes '
+                   '''inbox/''), with DELETE and INSERT on mg.policy_rules or with memory-gate-admin policy unset '
+                   'and policy set; then apply the schema again.';
+  END IF;
+END
+$$;
+ALTER TABLE mg.policy_rules VALIDATE CONSTRAINT policy_rules_path_prefix_shape;
 
 -- Category of a target path. Comparison is on lower-cased NFC text on both sides, so 'finance/x.md' or a
 -- decomposed accent cannot dodge a rule written as 'Finance/'. lower() follows the database's locale: with the C
