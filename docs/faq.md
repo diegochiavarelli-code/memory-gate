@@ -54,8 +54,10 @@ Nothing. `search` and `recent` return only notes of its scopes. `fetch` of a not
 `not found`, with the same text as for a note that does not exist, so the assistant cannot tell whether a path
 exists. It cannot list scopes, and it sees its own proposals only.
 
-Two limits to this: answer times are not equalised, and where the owner made a path `auto_approve`, the outcome
-of a proposal can leak whether a hidden note exists (D1 in the [threat model](threat-model.md#reading)).
+Two limits to this: answer times are not equalised (D13), and the outcome of a proposal that was approved, by a
+person or by an `auto_approve` rule, can leak whether a hidden note exists (D1 in the
+[threat model](threat-model.md#reading)). The review tool warns the approver when a proposal targets a note its
+author cannot read.
 
 ## Can an assistant edit or delete a note?
 
@@ -65,5 +67,6 @@ person, in the vault folder.
 ## Is every proposal read by a person?
 
 By default, yes. The owner can mark path prefixes `auto_approve` in `mg.policy_rules`; proposals for those paths
-go to the writer without a person, and the record says they were decided by `policy`. There are no such rules
-unless the owner adds them.
+go to the writer without a person when the proposer reads nothing but the `public` scope, and the record says
+they were decided by `policy`. A proposer that reads a reserved scope waits for a person there too: it could
+carry reserved text into a note everybody reads. There are no such rules unless the owner adds them.

@@ -64,9 +64,9 @@ prefix wins, ignoring case and Unicode normalisation form. No match means `needs
 
 A prefix names a folder or one note, never a raw string: it ends with `/` (`Journal/log/`: the folder and
 everything below it) or with `.md` in any letter case (`MEMORY_POLICY.md`), and has the shape of the start of a
-target path (relative, no `..`, no backslash, no control character, no empty or `.` segment). A rule covers every
-path that starts with its text, so `inbox` would also cover `inbox-private/x.md`; for the same reason a note rule
-also covers a path that goes on after it (`Log.md.old.md`). The constraint `policy_rules_path_prefix_shape`
+target path (relative, no `..`, no backslash, no control character, no empty or `.` segment). A folder rule
+covers every path below the folder; a note rule covers that path only (`Log.md` covers neither `Log.md.old.md`
+nor `Logbook.md`). A raw string such as `inbox` would also cover `inbox-private/x.md`, which is why it is refused. The constraint `policy_rules_path_prefix_shape`
 refuses anything else, and `memory-gate-admin policy set` refuses it first.
 
 Upgrading a database that holds a rule of another shape: `002_proposals.sql` stops with an error that names the
@@ -74,7 +74,7 @@ rules (up to ten; a character outside printable ASCII is shown as `?`) and rolls
 you, because turning `inbox` into `inbox/` would change what is forbidden, or written without a person, behind
 your back. Remove each rule and add it again in the form you mean (`memory-gate-admin policy unset inbox`, then
 `policy set inbox/ ...`, or `DELETE` and `INSERT`), and apply again. `memory-gate-admin schema apply` shows the
-SQLSTATE of that error (`23514`), not its text: `memory-gate-admin policy list` shows the rules.
+SQLSTATE of that error (`23514`) and what to do, not the rules: `memory-gate-admin policy list` shows them.
 
 `auto_approve` is for proposers that read nothing but `public`. A proposal under an `auto_approve` prefix is
 approved by the policy (`decided_by = 'policy'`) only when `mg.public_only()` is true for its consumer: the role
@@ -123,8 +123,9 @@ Errors raised by the schema carry their own SQLSTATE:
 
 ## Known limitations
 
-D1 to D10 in the [threat model](../docs/threat-model.md#known-limitations): the oracle in `auto_approve` areas,
-cluster-wide roles, immutability that the owner or a superuser can switch off, a search that does not use the GIN
-index, permissive idempotency, a category fixed when the proposal is made, no shared-role pooler, a slow
-writer that can lose its claim, policy prefixes that match letter case only as far as the database's `lower()`
-does, and a catalog that every login role can read.
+D1 to D13 in the [threat model](../docs/threat-model.md#known-limitations): the outcome of an approved proposal
+as an oracle on notes its author cannot read, cluster-wide roles, immutability that the owner or a superuser can
+switch off, a search that does not use the GIN index, permissive idempotency, a category fixed when the proposal
+is made, no shared-role pooler, a slow writer that can lose its claim, policy prefixes that match letter case only
+as far as the database's `lower()` does, a catalog that every login role can read, a `forbidden` answer that
+tells which prefixes are forbidden, proposal ids from one sequence, and response times that are not equalised.

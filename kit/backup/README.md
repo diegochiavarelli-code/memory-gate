@@ -87,7 +87,7 @@ kit/backup/mg_restore_test.sh /var/backups/memory-gate/mg-backup-20260110T031500
     PASS outcomes_sha256: matches the manifest
     PASS catalog_sha256: matches the manifest
     PASS privileges: nothing in schema mg is granted to PUBLIC
-    PASS schema: 5 views, 22 functions, 11 triggers, all enabled
+    PASS schema: 5 views, 24 functions, 11 triggers, all enabled
     restore test: 24 passed, 0 failed
 
 It needs Docker and the backup folder, nothing else. Docker starts an image it already has without looking for a

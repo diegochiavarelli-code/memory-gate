@@ -86,7 +86,7 @@ target path a category when the proposal is made:
 | Category | Effect |
 |---|---|
 | `needs_approval` (default) | the proposal waits for a person |
-| `auto_approve` | the proposal goes straight to the write queue, decided by `policy` |
+| `auto_approve` | the proposal of a consumer that reads nothing but `public` goes straight to the write queue, decided by `policy`; any other consumer's waits for a person |
 | `forbidden` | `mg.propose()` fails with `MG403` |
 
 ### Outcomes and their states
@@ -104,7 +104,7 @@ stateDiagram-v2
     state "rejected / none" as rejected
 
     [*] --> pending: propose
-    [*] --> queued: propose on an auto_approve path
+    [*] --> queued: propose on an auto_approve path, reading only public
     pending --> queued: decide approved
     pending --> rejected: decide rejected
     queued --> writing: claim

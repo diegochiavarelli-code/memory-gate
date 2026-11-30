@@ -288,7 +288,7 @@ Notes the caller may read whose file changed in the last `days` days, newest fir
 ```
 
 Nothing is written. The proposal waits for a person, unless the owner made its path `auto_approve`
-(then `decision` is `approved` and `execution` is `queued`). There is no argument for the consumer: the database
+and the consumer reads nothing but `public` (then `decision` is `approved` and `execution` is `queued`). There is no argument for the consumer: the database
 records the role the server logged in as. A replay of a proposal older than 366 days returns only
 `{"id": ..., "replayed": true}`.
 

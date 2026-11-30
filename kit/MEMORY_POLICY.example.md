@@ -72,8 +72,10 @@ psql "$OWNER_DSN" -v ON_ERROR_STOP=1 -f policy_rules.sql                        
 psql "$OWNER_DSN" -v ON_ERROR_STOP=1 -c 'BEGIN' -f policy_rules.sql -c 'ROLLBACK'  # only look
 ```
 
-Use `auto_approve` only for paths in a scope every proposer may read: through the outcome of its own proposal a
-consumer can otherwise probe notes it cannot read (limitation D1 in Memory Gate's `docs/threat-model.md`).
+`auto_approve` decides alone only for a consumer that reads nothing but `public`; the proposal of a consumer with
+a reserved scope waits for a person under such a prefix too. Use it only for paths in a scope every proposer may
+read: through the outcome of its own proposal a consumer can otherwise probe notes it cannot read (limitation D1
+in Memory Gate's `docs/threat-model.md`).
 
 ## 3. Limits
 

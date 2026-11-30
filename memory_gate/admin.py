@@ -175,8 +175,8 @@ def check_policy_prefix(prefix: str, *, removing: bool = False) -> str:
     """The shape mg.policy_rules accepts (its CHECK constraints), refused here first so that the message can say
     how to write the prefix. The value is not repeated.
 
-    A rule matches every target path that starts with its text, so it must name a folder (`Journal/log/`) or one
-    note (`Journal/log.md`): written as `inbox`, it would also cover `inbox-private/`. With `removing`, only what
+    A rule names a folder and everything below it (`Journal/log/`) or one note (`Journal/log.md`): written as a
+    raw string such as `inbox`, it would also cover `inbox-private/`. With `removing`, only what
     no stored rule can hold is refused: a rule stored before the database asked for this shape stops the schema
     from being applied until it is gone, so `policy unset` must still be able to name it."""
     if not isinstance(prefix, str) or not 1 <= len(prefix) <= MAX_POLICY_PREFIX:
@@ -194,8 +194,8 @@ def check_policy_prefix(prefix: str, *, removing: bool = False) -> str:
                            "or './Folder/')")
     if not _PREFIX_END.search(prefix):
         raise AdminRefused("invalid prefix: end it with '/' for a folder and everything below it (Journal/log/), or "
-                           "with '.md' for one note (Journal/log.md). A rule covers every path that starts with its "
-                           "text: without the ending, a rule for 'inbox' would also cover 'inbox-private/'")
+                           "with '.md' for one note (Journal/log.md). Without the ending a rule would cover every path "
+                           "that starts with its text: 'inbox' would also cover 'inbox-private/'")
     return prefix
 
 
@@ -495,8 +495,16 @@ def apply_schema(conn: Any, out: Callable[[str], None], *, keep_public: bool = F
                 with contextlib.suppress(psycopg2.Error):
                     cur.execute("ROLLBACK")  # the file's own BEGIN left the session in a failed transaction
                 db_error(log, exc, f"applying {name}")
+                why = ""
+                if getattr(exc.diag, "constraint_name", None) == "policy_rules_path_prefix_shape":
+                    # The one refusal an upgrade can meet by design. The database's own message names the rules;
+                    # here only what to do, because a stored prefix may hold anything.
+                    why = (". A stored policy rule names neither a folder nor a note, and no rule is rewritten for "
+                           "you: see the rules with 'policy list', remove each one that does not end with '/' or "
+                           "'.md' with 'policy unset PREFIX', add it again in the form you mean with 'policy set', "
+                           "then apply the schema again")
                 raise Failed(f"{name} was not applied (rolled back) and the files after it were not attempted; "
-                             "the files before it are in place and can be applied again") from None
+                             f"the files before it are in place and can be applied again{why}") from None
             out(f"applied {name}")
         owner = schema_owner(cur)
         public = public_may_connect(cur)
@@ -754,7 +762,8 @@ def policy_set(conn: Any, prefix: str, category: str, out: Callable[[str], None]
     out(f"policy: {_shown(prefix)} -> {category} ({was}); it applies to proposals made from now on")
     _note_hidden(prefix, out)
     if category == "auto_approve":
-        out("WARNING: proposals under this prefix are written to the vault without a person approving them, and "
+        out("WARNING: under this prefix the proposals of a consumer that reads nothing but the scope public are "
+            "written to the vault without a person approving them (those of any other consumer still wait), and "
             "their outcome lets a proposer probe notes it cannot read (threat model, D1). Use auto_approve only "
             "for paths that every proposer may read anyway")
 

@@ -55,12 +55,12 @@ COMMENT ON TABLE mg.policy_rules IS
   'A prefix is a folder (it ends with /) or one note (it ends with .md). '
   'Matching ignores Unicode normalization form, and letter case as far as lower() of this database goes.';
 
--- Prefix shape, re-applied on every run. mg.category matches with starts_with, so a rule covers every path that
--- begins with its text: written as 'inbox' it also covered 'inbox-private/x.md', and as an auto_approve rule it
--- let writes to a sibling folder skip the person. A rule therefore names
---   * a folder, ending with '/': the folder and everything below it; or
---   * one note, ending with '.md' in any letter case. The match stays a prefix match: 'Log.md' also covers a path
---     that goes on after it ('Log.md.old.md', 'Log.md/x.md');
+-- Prefix shape, re-applied on every run. A rule written as a raw string covers every path that begins with its
+-- text: as 'inbox' it also covered 'inbox-private/x.md', and as an auto_approve rule it let writes to a sibling
+-- folder skip the person. A rule therefore names
+--   * a folder, ending with '/': the folder and everything below it (a prefix match in mg.category); or
+--   * one note, ending with '.md' in any letter case: that path and no other (an exact match in mg.category, so
+--     'Log.md' covers neither 'Log.md.old.md' nor a folder 'Log.md/');
 -- and has the shape of the start of a target path: relative (a leading '/' is an empty first segment), no '..'
 -- anywhere, no control characters (the class of proposals_target_path_shape), no backslash, no empty or '.'
 -- segment. No target path can contain any of these, so such a rule could only mislead who reads the table.
@@ -103,8 +103,10 @@ BEGIN
     RAISE EXCEPTION 'mg.policy_rules: % rule(s) name neither a folder nor a note: %',
       v_count, v_shown || CASE WHEN v_count > 10 THEN ', ...' ELSE '' END
       USING ERRCODE = 'check_violation',
-            DETAIL = 'A rule covers every target path that starts with its text, so a prefix must end with ''/'' '
-                     '(a folder and everything below it) or with ''.md'' (one note), and hold no empty, ''.'' or '
+            TABLE = 'policy_rules',
+            CONSTRAINT = 'policy_rules_path_prefix_shape',
+            DETAIL = 'A rule names a folder or one note: its prefix must end with ''/'' (the folder and '
+                     'everything below it) or with ''.md'' (that note only), and hold no empty, ''.'' or '
                      '''..'' segment, no backslash and no control character. Above, ''?'' stands for a character '
                      'outside printable ASCII.',
             HINT = 'Nothing was changed, and no rule is rewritten for you: its meaning is yours to decide. Remove '
@@ -116,8 +118,9 @@ END
 $$;
 ALTER TABLE mg.policy_rules VALIDATE CONSTRAINT policy_rules_path_prefix_shape;
 
--- Category of a target path. Comparison is on lower-cased NFC text on both sides, so 'finance/x.md' or a
--- decomposed accent cannot dodge a rule written as 'Finance/'. lower() follows the database's locale: with the C
+-- Category of a target path: the longest rule that covers it. A rule that ends with '/' covers every path below
+-- that folder; any other rule (one note, 'Name.md') covers that path only. Comparison is on lower-cased NFC text
+-- on both sides, so 'finance/x.md' or a decomposed accent cannot dodge a rule written as 'Finance/'. lower() follows the database's locale: with the C
 -- locale it folds ASCII letters only, and no locale folds everything a file system may fold (U+017F, the long s,
 -- opens a folder spelled with "s" on APFS). So this is not the wall against such spellings: the writer is, which
 -- refuses a path that exists in the vault only under another spelling (other_spelling). Owner only; called by
@@ -130,7 +133,9 @@ AS $$
   SELECT coalesce(
     (SELECT r.category
        FROM mg.policy_rules r
-      WHERE starts_with(normalize(lower(p_target_path), NFC), normalize(lower(r.path_prefix), NFC))
+      WHERE CASE WHEN right(r.path_prefix, 1) = '/'
+                 THEN starts_with(normalize(lower(p_target_path), NFC), normalize(lower(r.path_prefix), NFC))
+                 ELSE normalize(lower(p_target_path), NFC) = normalize(lower(r.path_prefix), NFC) END
       ORDER BY char_length(r.path_prefix) DESC, r.path_prefix
       LIMIT 1),
     'needs_approval')

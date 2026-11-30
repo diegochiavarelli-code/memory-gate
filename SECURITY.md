@@ -40,7 +40,7 @@ A way to break one of the things the project claims ([README](README.md#security
 These are documented behaviour, not vulnerabilities. Reports that improve them are welcome as ordinary issues.
 
 - The known limitations listed in the [threat model](docs/threat-model.md#known-limitations), for example the
-  missing TLS and rate limits, the `auto_approve` oracle, or timing differences between a hidden and a missing
+  missing TLS and rate limits, the oracle in the outcome of an approved proposal, or timing differences between a hidden and a missing
   note.
 - The bypasses of the guard hooks listed in [`kit/hooks/README.md`](kit/hooks/README.md#known-bypasses). The
   hooks are heuristics; a bypass that is not on the list is worth an ordinary issue or a test row.

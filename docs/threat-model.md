@@ -53,7 +53,7 @@ the next section.
 |---|---|---|---|---|
 | Reading a scope without membership | consumer, compromised consumer | `mg.readable_notes` filters on the scopes of `session_user`; no direct read of `mg.notes`; a hidden note answers like a missing one | [T1](threat-tests.md#t1) | response times (D13); the oracle on approved proposals (D1); search results and `recent` list paths and titles of readable notes only, but a readable note may itself mention a hidden one |
 | Acting as another consumer | consumer, compromised consumer | one token per consumer, compared in constant time; the database records `session_user`, never a parameter | [T2](threat-tests.md#t2) | a stolen token is that consumer until it is revoked; no token expiry or rotation aid |
-| Instructions hidden in a note | malicious note or page | notes come back as data in a fixed JSON frame with an untrusted-data notice | [T3](threat-tests.md#t3) | the notice is advice to a model, not a control: a model may still follow the text. The damage is bounded to what that consumer can read and to proposals a person must approve; exfiltration through the client's other tools is not bounded (K2) |
+| Instructions hidden in a note | malicious note or page | notes come back as data in a fixed JSON frame with an untrusted-data notice | [T3](threat-tests.md#t3) | the notice is advice to a model, not a control: a model may still follow the text. The damage is bounded to what that consumer can read and to proposals a person must approve (the policy alone approves only for a consumer that reads nothing but `public`); exfiltration through the client's other tools is not bounded (K2) |
 | A proposal that hides part of itself from the approver | compromised consumer, malicious page | every field is neutralised for the terminal; each line of the text is prefixed; invisible characters are counted | [T4](threat-tests.md#t4) | persuasive but visible text; homoglyphs in ordinary words; unusual tab stops |
 | A proposal changed after it was read | compromised consumer | proposals are immutable; every decision is compare-and-swap on `revision` | [T5](threat-tests.md#t5) | the owner or a superuser can drop the triggers (D3) |
 | A write outside the vault folder | compromised consumer | shape checks on the path; every component checked without following symbolic links; writes relative to held folder descriptors | [T6](threat-tests.md#t6) | hard links that already point outside; bind mounts and network file systems; the vault root itself (W7) |
@@ -66,7 +66,7 @@ the next section.
 | Replays | consumer | `(consumer, idempotency_key)` is unique and returns the first proposal | [T13](threat-tests.md#t13) | D5, S6 |
 | Flooding the server or the approver | compromised consumer | length limits; a daily proposal cap per consumer; statement timeout; a cap on connections | [T14](threat-tests.md#t14) | S2, S3: an authenticated consumer can still slow the others down |
 | Eavesdropping | network attacker | none in the server | [T15](threat-tests.md#t15) | S1 |
-| A change reaches the vault without an approval | consumer, compromised consumer | consumer roles can only insert a proposal; only the approver's decision moves it to the write queue; the writer reads nothing but that queue | [T16](threat-tests.md#t16) | paths the owner marked `auto_approve`; a person who approves without reading; direct edits of the vault folder by whoever may write it |
+| A change reaches the vault without an approval | consumer, compromised consumer | consumer roles can only insert a proposal; only the approver's decision moves it to the write queue; the writer reads nothing but that queue | [T16](threat-tests.md#t16) | paths the owner marked `auto_approve`, for proposers that read nothing but `public`; a person who approves without reading; direct edits of the vault folder by whoever may write it |
 | An approved proposal is written twice | careless operator | a claim is compare-and-swap; a block already in place is recorded, not written again; a file lock on the vault | [T17](threat-tests.md#t17) | W4, D8 |
 | The record is rewritten | compromised consumer, careless operator | triggers refuse changes to proposals and history, for the owner too; every change adds a history row with the login role | [T18](threat-tests.md#t18) | D3; the history is not signed or chained |
 | A coding agent reads secrets on the vault machine | coding agent | `kit/hooks/guard_secrets.py` | [T19](threat-tests.md#t19) | H1 to H10 |
@@ -125,10 +125,13 @@ Component documents point here.
 
 ### Reading
 
-- **D1 Oracle in `auto_approve` areas.** A proposer may target paths in scopes it cannot read. Through
-  `my_proposals` it sees whether a write ended `written` or `failed`, so with a guessed `base_hash` it can test the
-  content of a note it cannot read, and learn whether a path exists. Use `auto_approve` only for paths that every
-  proposer may read anyway.
+- **D1 The outcome of an approved proposal is an oracle.** A proposer may target paths in scopes it cannot read.
+  Once such a proposal is approved, by a person or by the policy, `my_proposals` shows whether the write ended
+  `written` or `failed`: with a guessed `base_hash` the proposer can test the content of a note it cannot read,
+  and with a path below a note's name it can learn whether the note exists. `memory-gate-review show` warns the
+  approver when the target is a note in a scope its author cannot read; it has no warning for a path next to
+  one, and under `auto_approve` nobody reads a warning: use `auto_approve` only for paths that every proposer may
+  read anyway.
 - **D13 Response times are not equalised.** A hidden note answers like a missing one in text and in code, but
   nothing pads the time of a call: `fetch` of a hidden path and of a missing one, or a proposal aimed at each, may
   take different times. The difference was not measured.

@@ -172,8 +172,8 @@ to know before you rely on this:
 - A stolen token is that consumer until you revoke it. Tokens do not expire.
 - The server speaks plain HTTP and has no rate limit: it needs a reverse proxy in front.
 - A person who approves without reading approves anything. Persuasive but visible text is not detected.
-- Paths the owner marks `auto_approve` are written without a person, and let a proposer probe notes it cannot
-  read.
+- Paths the owner marks `auto_approve` are written without a person when the proposer reads nothing but
+  `public`. The outcome of an approved proposal lets its author probe notes it cannot read.
 - The guard hooks for coding agents in `kit/hooks/` are heuristics with a documented list of bypasses. File
   permissions are the boundary there.
 - Answer times are not equalised between a hidden note and a missing one.

@@ -233,7 +233,8 @@ def test_a_folder_rule_does_not_cover_a_sibling_whose_name_starts_the_same(db, r
         "Log.md": "forbidden",
         "log.MD": "forbidden",
         "Logbook.md": "needs_approval",
-        "Log.md.old.md": "forbidden",  # a note rule is still matched as a prefix: it covers what goes on after it
+        "Log.md.old.md": "needs_approval",  # a note rule is one note: nothing that goes on after its name
+        "Log.md/x.md": "needs_approval",  # nor a folder of that name
     }
     for target, expected in cases.items():
         assert db.one("admin", "SELECT mg.category(%s)", (target,)) == expected, target
@@ -252,8 +253,18 @@ def _apply_expecting_refusal(db):
 def test_applying_the_schema_stops_on_a_stored_rule_of_another_shape_and_rewrites_nothing(db):
     shape = "SELECT convalidated FROM pg_constraint WHERE conname = 'policy_rules_path_prefix_shape'"
     assert db.run("admin", shape) == [(True,)]
-    # A database from before the constraint, with two rules it would refuse and one it accepts.
+    # A database from before the constraint, with two rules it would refuse and one it accepts, and with the
+    # mg.category of that time, which matched every rule as a prefix.
     db.run("admin", "ALTER TABLE mg.policy_rules DROP CONSTRAINT policy_rules_path_prefix_shape")
+    db.run("admin", """
+        CREATE OR REPLACE FUNCTION mg.category(p_target_path text) RETURNS text
+        LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, mg, pg_temp AS $$
+          SELECT coalesce(
+            (SELECT r.category FROM mg.policy_rules r
+              WHERE starts_with(normalize(lower(p_target_path), NFC), normalize(lower(r.path_prefix), NFC))
+              ORDER BY char_length(r.path_prefix) DESC, r.path_prefix LIMIT 1),
+            'needs_approval')
+        $$""")
     db.run("admin", "INSERT INTO mg.policy_rules VALUES ('inbox', 'auto_approve'), ('Finance/', 'forbidden'), "
                     "(%s, 'forbidden')", ("odd" + chr(0x1B) + "[2K" + chr(0xE9),))
     before = db.run("admin", "SELECT path_prefix, category FROM mg.policy_rules ORDER BY 1")
@@ -265,7 +276,8 @@ def test_applying_the_schema_stops_on_a_stored_rule_of_another_shape_and_rewrite
     assert "end with '/'" in error.diag.message_detail and "'?' stands for" in error.diag.message_detail
     assert "Nothing was changed" in error.diag.message_hint and "'inbox/'" in error.diag.message_hint
     assert chr(0x1B) not in str(error) and chr(0xE9) not in str(error)  # nothing raw reaches the owner's terminal
-    # Nothing was rewritten or removed, the file rolled back whole, and the rule still means what it meant.
+    # Nothing was rewritten or removed, the file rolled back whole (the function of that time included), and the
+    # rule still means what it meant.
     assert db.run("admin", "SELECT path_prefix, category FROM mg.policy_rules ORDER BY 1") == before
     assert db.run("admin", shape) == []
     assert db.one("admin", "SELECT mg.category('inbox-private/x.md')") == "auto_approve"

@@ -115,7 +115,7 @@ matching prefix wins) decides what happens next. The rules of this vault are kep
 | Category | Paths | What happens |
 |---|---|---|
 | `needs_approval` (default) | everything not listed below | a person approves or rejects with `memory-gate-review` |
-| `auto_approve` | `<none, or e.g. Journal/assistant-log/>` | written without a person; only for areas every proposer may read anyway |
+| `auto_approve` | `<none, or e.g. Journal/assistant-log/>` | written without a person when the proposer reads nothing but `public` (any other proposer's proposal waits); only for areas every proposer may read anyway |
 | `forbidden` | `<Finance/>`, `_inbox/`, `VAULT_SCHEMA.md` | the proposal is refused at once |
 
 Always a person, never a proposal: editing or deleting existing text, moving or renaming notes, anything in a

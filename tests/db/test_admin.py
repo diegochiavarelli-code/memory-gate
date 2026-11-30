@@ -918,8 +918,9 @@ def test_policy_set_list_and_unset(owned):
     assert result.out == ["policy: Finance/ -> forbidden (new rule); it applies to proposals made from now on"]
     result = owned.ok("policy", "set", "Journal/log/", "auto_approve")
     assert result.out[0].startswith("policy: Journal/log/ -> auto_approve (new rule)")
-    assert len(result.out) == 2 and result.out[1].startswith("WARNING: proposals under this prefix are written to "
-                                                             "the vault without a person approving them")
+    assert len(result.out) == 2 and result.out[1].startswith("WARNING: under this prefix the proposals of a "
+                                                             "consumer that reads nothing but the scope public are "
+                                                             "written to the vault without a person approving them")
     assert "D1" in result.out[1]
     assert (category("Finance/x.md"), category("Journal/log/a.md"), category("Other/a.md")) == (
         "forbidden", "auto_approve", "needs_approval")
@@ -994,6 +995,9 @@ def test_a_rule_stored_before_the_shape_was_asked_stops_schema_apply_until_the_o
     assert result.code == 1 and result.out == ["applied 001_core.sql"]
     assert "002_proposals.sql was not applied (rolled back)" in result.err
     assert "sqlstate=23514" in owned.caplog.text
+    # The command says what to do, without repeating the stored prefix.
+    assert "names neither a folder nor a note" in result.err and "policy unset PREFIX" in result.err
+    assert "inbox" not in result.err
     assert owned.sql("SELECT path_prefix, category FROM mg.policy_rules ORDER BY 1") == [
         ("Finance/", "forbidden"), ("inbox", "auto_approve")]
     assert [line.split() for line in owned.ok("policy", "list").out[1:3]] == [["Finance/", "forbidden"],
