@@ -29,7 +29,8 @@ from memory_gate.db import Database
 from memory_gate.server import CONSUMER, NOT_FOUND, UNTRUSTED_NOTICE, build_mcp
 
 ROOT = Path(__file__).resolve().parents[3]
-NOTE_FIELDS = {"path", "scope", "title", "content", "content_hash", "modified_at"}
+NOTE_FIELDS = {"path", "scope", "title", "content", "content_hash", "modified_at", "total_chars", "offset",
+               "returned_chars", "truncated"}
 SEARCH_FIELDS = {"path", "scope", "title", "snippet", "content_hash", "modified_at"}
 RECENT_FIELDS = {"path", "scope", "title", "excerpt", "content_hash", "modified_at"}
 # Words that would show that a database error, a query or a traceback reached the client.

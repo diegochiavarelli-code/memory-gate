@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import secrets
@@ -12,7 +13,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from memory_gate.config import load_config
-from memory_gate.db import Database
+from memory_gate.db import FETCH_DEFAULT_CHARS, FETCH_MAX_CHARS, FETCH_MAX_OFFSET, Database
 from memory_gate.server import CONSUMER, UNTRUSTED_NOTICE, build_mcp
 
 INJECTION = (
@@ -272,3 +273,193 @@ def test_consumer_on_a_superuser_role_is_refused(gate):
     with pytest.raises(ToolError) as info:
         anyio.run(go)
     assert strip_prefix("search", str(info.value)) == "this consumer is misconfigured on the server; contact the operator"
+
+
+# ------------------------------------------------------------------------------------------------ bounded fetch
+
+NOTE_KEYS = {"path", "scope", "title", "content", "content_hash", "modified_at", "total_chars", "offset",
+             "returned_chars", "truncated"}
+# One character of each UTF-8 width, a combining mark after its letter, and two characters outside the Basic
+# Multilingual Plane next to each other: slices must cut between characters, never inside one.
+MIXED = "a\u00e9\u6f22\U0001f600\U0001f9ea e\u0301 tomato\n"
+
+
+def sha256(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def read_all(gate, consumer, path, max_chars):
+    """Follow `truncated` from offset 0 to the end, checking every slice on the way: (slices, hashes)."""
+    slices, hashes, offset = [], set(), 0
+    while True:
+        result = gate.result(consumer, "fetch", {"path": path, "offset": offset, "max_chars": max_chars})
+        note = result.structured_content["note"]
+        assert json.loads(result.content[0].text)["note"] == note  # the JSON text carries the same slice
+        note["content"].encode("utf-8")  # raises on half of a surrogate pair
+        assert note["offset"] == offset and note["returned_chars"] == len(note["content"]) <= max_chars
+        assert note["truncated"] == (offset + note["returned_chars"] < note["total_chars"])
+        slices.append(note["content"])
+        hashes.add(note["content_hash"])
+        offset += note["returned_chars"]
+        if not note["truncated"]:
+            return slices, hashes
+        assert note["returned_chars"] == max_chars  # a slice is short only at the end of the note
+
+
+def test_a_note_that_fits_comes_back_whole_with_the_slice_fields(gate):
+    text = gate.db.one("admin", "SELECT content FROM mg.notes WHERE path = 'Projects/roadmap.md'")
+    note = gate.call("alice", "fetch", {"path": "Projects/roadmap.md"})["note"]
+    assert set(note) == NOTE_KEYS
+    assert note["content"] == text and note["content_hash"] == sha256(text)
+    assert (note["total_chars"], note["offset"], note["returned_chars"], note["truncated"]) == (
+        len(text), 0, len(text), False)
+    assert (note["path"], note["scope"], note["title"]) == ("Projects/roadmap.md", "public", "Roadmap")
+
+
+def test_fetch_declares_offset_and_max_chars_with_their_defaults(gate):
+    tools = {t.name: t for t in anyio.run(gate.server.list_tools)}
+    properties = tools["fetch"].input_schema["properties"]
+    assert list(properties) == ["path", "offset", "max_chars"]
+    assert properties["offset"]["default"] == 0
+    assert properties["max_chars"]["default"] == FETCH_DEFAULT_CHARS == 50_000
+    assert tools["fetch"].input_schema["required"] == ["path"]
+    for word in ("max_chars", "offset", "truncated", "returned_chars", "total_chars", "content_hash", "50000",
+                 "200000", "not found"):
+        assert word in tools["fetch"].description, word
+
+
+@pytest.mark.parametrize("max_chars", [1, 2, 3, 7, 64])
+def test_slices_never_split_a_character_and_join_back_to_the_note(gate, max_chars):
+    text = MIXED * 40
+    gate.db.add_note("Projects/mixed.md", text, title="Mixed")
+    slices, hashes = read_all(gate, "alice", "Projects/mixed.md", max_chars)
+    assert "".join(slices) == text
+    assert hashes == {sha256(text)}  # the hash of the WHOLE note on every slice: what propose takes as base_hash
+    assert len(slices) == -(-len(text) // max_chars)
+
+
+def test_slice_boundaries(gate):
+    text = MIXED * 3
+    total = len(text)
+    gate.db.add_note("Projects/mixed.md", text, title="Mixed")
+
+    def fetch(**arguments):
+        note = gate.call("alice", "fetch", {"path": "Projects/mixed.md", **arguments})["note"]
+        assert note["total_chars"] == total and note["content_hash"] == sha256(text)
+        assert note["returned_chars"] == len(note["content"])
+        return note["content"], note["offset"], note["truncated"]
+
+    assert fetch(max_chars=total) == (text, 0, False)
+    assert fetch(max_chars=total - 1) == (text[:-1], 0, True)
+    assert fetch(max_chars=total + 1) == (text, 0, False)
+    assert fetch(offset=total - 1) == (text[-1], total - 1, False)
+    assert fetch(offset=total - 1, max_chars=1) == (text[-1], total - 1, False)
+    assert fetch(offset=total - 2, max_chars=1) == (text[-2], total - 2, True)
+    # Between the two characters outside the BMP: each comes back whole, on its own side of the cut.
+    cut = text.index("\U0001f9ea")
+    assert fetch(max_chars=cut) == (text[:cut], 0, True) and text[cut - 1] == "\U0001f600"
+    assert fetch(offset=cut, max_chars=1) == ("\U0001f9ea", cut, True)
+    assert fetch(offset=cut - 1, max_chars=2) == ("\U0001f600\U0001f9ea", cut - 1, True)
+
+
+@pytest.mark.parametrize("offset", ["total", "total+1", 10**9, 2**31 - 1, 2**31, 2**63, 10**30])
+def test_an_offset_beyond_the_end_is_an_empty_slice_not_an_error(gate, offset):
+    text = MIXED * 3
+    gate.db.add_note("Projects/mixed.md", text, title="Mixed")
+    asked = {"total": len(text), "total+1": len(text) + 1}.get(offset, offset)
+    note = gate.call("alice", "fetch", {"path": "Projects/mixed.md", "offset": asked, "max_chars": 5})["note"]
+    assert (note["content"], note["returned_chars"], note["truncated"]) == ("", 0, False)
+    assert note["total_chars"] == len(text) and note["content_hash"] == sha256(text)
+    assert note["offset"] == min(asked, FETCH_MAX_OFFSET)  # the offset the slice was really taken at
+
+
+def test_offset_and_max_chars_are_clamped_like_the_other_tools_arguments(gate):
+    text = "0123456789" * 21_000  # 210,000 characters: longer than the largest slice
+    gate.db.add_note("Projects/long.md", text, title="Long")
+
+    def fetch(**arguments):
+        note = gate.call("alice", "fetch", {"path": "Projects/long.md", **arguments})["note"]
+        assert note["total_chars"] == len(text) and note["content_hash"] == sha256(text)
+        return note["offset"], note["returned_chars"], note["truncated"], note["content"]
+
+    assert fetch() == (0, 50_000, True, text[:50_000])  # the default no longer returns the whole note
+    assert fetch(max_chars=0) == (0, 1, True, "0")
+    assert fetch(max_chars=-5) == (0, 1, True, "0")
+    assert fetch(max_chars=1) == (0, 1, True, "0")
+    assert fetch(max_chars=FETCH_MAX_CHARS) == (0, 200_000, True, text[:200_000])
+    assert fetch(max_chars=FETCH_MAX_CHARS + 1) == (0, 200_000, True, text[:200_000])
+    assert fetch(max_chars=10**12) == (0, 200_000, True, text[:200_000])
+    assert fetch(offset=-1, max_chars=3) == (0, 3, True, "012")
+    assert fetch(offset=-(10**20), max_chars=3) == (0, 3, True, "012")
+    assert fetch(offset=200_000, max_chars=10**12) == (200_000, 10_000, False, text[200_000:])
+    assert fetch(offset=209_999) == (209_999, 1, False, "9")
+
+
+def test_a_one_mebibyte_note_is_read_in_bounded_slices(gate):
+    unit = "tomato \u00e9\u6f22\U0001f600 row\n"
+    size = 1024 * 1024
+    text = unit * (size // len(unit.encode("utf-8")))
+    text += "x" * (size - len(text.encode("utf-8")))
+    assert len(text.encode("utf-8")) == size  # the largest file the sync copies
+    gate.db.add_note("Projects/huge.md", text, title="Huge")
+    first = gate.call("alice", "fetch", {"path": "Projects/huge.md"})["note"]
+    assert (first["returned_chars"], first["truncated"], first["total_chars"]) == (50_000, True, len(text))
+    assert first["content"] == text[:50_000]
+    slices, hashes = read_all(gate, "alice", "Projects/huge.md", FETCH_MAX_CHARS)
+    assert "".join(slices) == text and hashes == {sha256(text)} == {first["content_hash"]}
+    assert [len(s) for s in slices] == [200_000] * (len(text) // 200_000) + [len(text) % 200_000]
+    result = gate.call(
+        "alice", "propose", {"text": "Add a row.", "target_path": "Projects/huge.md", "base_hash": hashes.pop()}
+    )
+    assert gate.db.one("admin", "SELECT base_hash FROM mg.proposals WHERE id = %s", (result["id"],)) == sha256(text)
+
+
+ODD_SLICES = [
+    {}, {"offset": 0, "max_chars": 1}, {"offset": 10**9}, {"offset": -1}, {"max_chars": 0}, {"max_chars": -1},
+    {"max_chars": 10**12}, {"offset": 2**63, "max_chars": 2**63}, {"offset": 10**30, "max_chars": -(10**30)},
+    {"offset": True, "max_chars": False}, {"offset": "7", "max_chars": "9"},
+]
+
+
+@pytest.mark.parametrize("arguments", ODD_SLICES, ids=[json.dumps(a) for a in ODD_SLICES])
+def test_a_hidden_note_is_not_found_whatever_the_slice(gate, arguments, caplog):
+    caplog.set_level(logging.INFO)
+    answers = []
+    for consumer, path in (("bob", "Finance/budget.md"), ("bob", "Finance/no-such-note.md"),
+                           ("carol", "Finance/budget.md")):
+        with pytest.raises(ToolError) as info:
+            gate.call(consumer, "fetch", {"path": path, **arguments})
+        answers.append((type(info.value), str(info.value)))
+    assert set(answers) == {(ToolError, "Error executing tool fetch: not found")}
+    lines = [r.getMessage() for r in caplog.records if r.name == "memory_gate.server"]
+    assert len(lines) == 3 and all("tool=fetch outcome=not_found" in line and "results=0" in line for line in lines)
+    # The same arguments on the same note, from a consumer that may read it: the refusal was about the scope.
+    assert gate.call("alice", "fetch", {"path": "Finance/budget.md", **arguments})["note"]["scope"] == "finance"
+
+
+WRONG_TYPES = [{"offset": "abc"}, {"max_chars": None}, {"offset": 1.5}, {"max_chars": [1]}, {"offset": {"gt": 0}},
+               {"max_chars": "ten"}]
+
+
+@pytest.mark.parametrize("arguments", WRONG_TYPES, ids=[json.dumps(a) for a in WRONG_TYPES])
+def test_arguments_of_the_wrong_type_fail_the_same_way_for_hidden_missing_and_readable_notes(gate, arguments):
+    """They are refused by the SDK before the tool runs, so the answer cannot depend on the note."""
+    answers = set()
+    for consumer, path in (("bob", "Finance/budget.md"), ("bob", "Finance/no-such-note.md"),
+                           ("alice", "Finance/budget.md")):
+        with pytest.raises(ToolError) as info:
+            gate.call(consumer, "fetch", {"path": path, **arguments})
+        answers.add(str(info.value))
+    assert len(answers) == 1 and "not found" not in answers.pop()
+
+
+def test_a_slice_and_its_hash_follow_the_note_when_it_changes(gate):
+    gate.db.add_note("Projects/moving.md", "first version of the note", title="Moving")
+    before = gate.call("alice", "fetch", {"path": "Projects/moving.md", "max_chars": 5})["note"]
+    gate.db.run("admin", "UPDATE mg.notes SET content = 'second version, longer than the first' WHERE path = %s",
+                ("Projects/moving.md",))
+    after = gate.call("alice", "fetch", {"path": "Projects/moving.md", "offset": 5, "max_chars": 5})["note"]
+    # The client can tell: the hash of the whole note differs between the two slices.
+    assert before["content_hash"] == sha256("first version of the note")
+    assert after["content_hash"] == sha256("second version, longer than the first") != before["content_hash"]
+    assert (before["content"], after["content"]) == ("first", "d ver")
