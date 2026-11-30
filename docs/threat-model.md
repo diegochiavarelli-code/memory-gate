@@ -51,7 +51,7 @@ the next section.
 
 | Threat | Actor | Mitigation | Evidence | Residual risk |
 |---|---|---|---|---|
-| Reading a scope without membership | consumer, compromised consumer | `mg.readable_notes` filters on the scopes of `session_user`; no direct read of `mg.notes`; a hidden note answers like a missing one | [T1](threat-tests.md#t1) | timing differences; the `auto_approve` oracle (D1); search results and `recent` list paths and titles of readable notes only, but a readable note may itself mention a hidden one |
+| Reading a scope without membership | consumer, compromised consumer | `mg.readable_notes` filters on the scopes of `session_user`; no direct read of `mg.notes`; a hidden note answers like a missing one | [T1](threat-tests.md#t1) | response times (D13); the oracle on approved proposals (D1); search results and `recent` list paths and titles of readable notes only, but a readable note may itself mention a hidden one |
 | Acting as another consumer | consumer, compromised consumer | one token per consumer, compared in constant time; the database records `session_user`, never a parameter | [T2](threat-tests.md#t2) | a stolen token is that consumer until it is revoked; no token expiry or rotation aid |
 | Instructions hidden in a note | malicious note or page | notes come back as data in a fixed JSON frame with an untrusted-data notice | [T3](threat-tests.md#t3) | the notice is advice to a model, not a control: a model may still follow the text. The damage is bounded to what that consumer can read and to proposals a person must approve; exfiltration through the client's other tools is not bounded (K2) |
 | A proposal that hides part of itself from the approver | compromised consumer, malicious page | every field is neutralised for the terminal; each line of the text is prefixed; invisible characters are counted | [T4](threat-tests.md#t4) | persuasive but visible text; homoglyphs in ordinary words; unusual tab stops |
@@ -61,7 +61,7 @@ the next section.
 | Forging the writer's marker | compromised consumer | one shared check that reads the text as a person or a model would | [T8](threat-tests.md#t8) | W9 |
 | A secret in a proposal | consumer | credential filter before the database; messages name the kind, never the value | [T9](threat-tests.md#t9) | S5 |
 | Leaks through logs and errors | careless operator | one metadata line per call; database errors reduced to class and SQLSTATE; fixed client messages | [T10](threat-tests.md#t10) | logs of the proxy, of Postgres and of the client; SDK validation messages echo the caller's own input to that caller |
-| A tool running with too much privilege | careless operator | every tool refuses a superuser login; the verifier fails on privileged attributes | [T11](threat-tests.md#t11) | D3, V3 |
+| A tool running with too much privilege | careless operator | every tool refuses a superuser login; the server checks each connection and refuses any role that is more than a consumer; the verifier fails on privileged attributes | [T11](threat-tests.md#t11) | D3, V3 |
 | Privileges granted by mistake | careless operator | each schema file revokes PUBLIC and resets the project roles; the verifier compares with the documented matrix | [T12](threat-tests.md#t12) | privileges outside schema `mg`; default privileges for future objects; V1, V2, V4 |
 | Replays | consumer | `(consumer, idempotency_key)` is unique and returns the first proposal | [T13](threat-tests.md#t13) | D5, S6 |
 | Flooding the server or the approver | compromised consumer | length limits; a daily proposal cap per consumer; statement timeout; a cap on connections | [T14](threat-tests.md#t14) | S2, S3: an authenticated consumer can still slow the others down |
@@ -89,7 +89,9 @@ Component documents point here.
   when a configured role is one of them, or a member of one of them, and warns about any other role that is a
   member of one of them (an administrator; a failure with `--strict`).
 - **D2 Roles are cluster-wide.** `mg_*` roles, scope roles included, are shared by every database on the server:
-  run one Memory Gate database per cluster, or separate clusters.
+  run one Memory Gate database per cluster, or separate clusters. Membership of a scope role counts whether or
+  not its privileges are inherited (`pg_has_role(..., 'MEMBER')`): a role granted `mg_scope_x` with
+  `INHERIT FALSE`, or through another role, reads scope `x`. The verifier reports memberships the same way.
 - **D10 The catalog is readable.** A role that can log in reads PostgreSQL's own catalog: the names of the scope
   roles, who is a member of what, and the planner's row estimates of the tables. Over HTTP a consumer never holds its
   DSN (the server does), so this matters to someone who obtained one, and to a client in stdio mode (S8).
@@ -127,6 +129,9 @@ Component documents point here.
   `my_proposals` it sees whether a write ended `written` or `failed`, so with a guessed `base_hash` it can test the
   content of a note it cannot read, and learn whether a path exists. Use `auto_approve` only for paths that every
   proposer may read anyway.
+- **D13 Response times are not equalised.** A hidden note answers like a missing one in text and in code, but
+  nothing pads the time of a call: `fetch` of a hidden path and of a missing one, or a proposal aimed at each, may
+  take different times. The difference was not measured.
 - **D4 Search does not use the GIN index.** Behind `security_barrier`, `@@` is not leakproof, so `mg.search` scans
   every readable note. Fine up to a few thousand notes: on a laptop, a search over 10,000 notes (280 MiB) took 0.2
   to 0.5 seconds, against well under a millisecond with the index.
@@ -148,17 +153,27 @@ Component documents point here.
   spelling the database does not fold is not matched by a `forbidden` or `auto_approve` rule and gets the default,
   or the rule of an enclosing prefix. The writer then refuses it when the path exists in the vault only under
   another spelling (`other_spelling`); on a file system that keeps the spellings apart it is a different folder.
+- **D11 The `forbidden` answer is a probe.** A proposal under a `forbidden` prefix is refused at once (`MG403`)
+  and is not stored, so the daily cap does not count it: a proposer can find out, without limit, which prefixes
+  the owner marked `forbidden`. The answer depends on the rules only, never on the notes: it does not say whether
+  anything exists below a prefix.
+- **D12 Proposal ids come from one sequence.** A proposer sees the ids of its own proposals. The gaps between
+  them say roughly how many proposals, refused attempts included, all consumers together made in between.
 - **W8 A terminal tool for one person.** `memory-gate-review` has no web interface, and Memory Gate sends no
   notification: `memory-gate-pending` only lets a scheduled job see that proposals wait, and delivery is the
   operator's. A member of `mg_notifier` learns which consumers have pending proposals, how many and since when.
   Names are neutralised for a terminal, not for chat markup.
 - **W9 The look-alike table is small.** The marker and heading checks cover the characters of the marker and of
   the heading only, not every Unicode confusable; a sufficiently exotic spelling could pass. It cannot fool the
-  writer's own parsing, which compares exact ASCII.
+  writer's own parsing, which compares exact ASCII. The heading line of a block (`## Added via Memory Gate (...)`)
+  is text for people, not proof of where a block came from: the proof is the pair of marker comments with the
+  proposal id, the record in the database and, with git, the commit that added the block.
 - **W10 The review tool escapes by rule and by list.** It shows as escapes every control, format, unassigned
   and private-use character, every space other than the plain one, and a list of letters that are drawn as
   nothing. A font may draw other characters as blanks or alike; and it cuts long lines by an estimate of the
-  terminal's width, which a terminal with unusual fonts or settings may not share.
+  terminal's width (emoji and characters of ambiguous width count as two columns), which a terminal with unusual
+  fonts or settings may not share. Right-to-left letters are announced with a warning, not reordered: digits and
+  punctuation next to them may be drawn in another order than they are stored.
 
 ### Writing to the vault
 
@@ -202,6 +217,10 @@ Component documents point here.
   Frontmatter stays part of the note text, and other keys (tags, aliases) are not used. A per-note scope in the
   frontmatter is not supported: scope comes from the path only.
 - **Y6 Files in flux.** A file changed while the run reads it may be copied half-written; the next run fixes it.
+  A file replaced during the run is skipped (`skipped_changed`), keeps its row and is copied by the next run.
+- **Y7 A note over 1 MiB is no longer copied.** The writer appends to notes of up to 16 MiB; the sync copies
+  notes of up to 1 MiB. A note that grows past 1 MiB keeps the row it had (`skipped_too_large`): readers see the
+  old text, and a `base_hash` taken from it no longer matches the file. Split the note.
 
 ### Verifier
 

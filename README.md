@@ -160,7 +160,7 @@ Each line is an invariant, the mechanism that holds it, and the row of the test 
 | Note text, tokens and DSNs stay out of logs and error messages | One metadata line per call. Database errors are reduced to a class and a code. Client messages are fixed texts | [T10](docs/threat-tests.md#t10) |
 | The wall can be checked from outside | `memory-gate-verify` checks roles, memberships, the effective privileges of every role, triggers and rules against an expected file, and probes as each consumer. It does not compare the text of functions and views with the shipped schema (V5) | [T11](docs/threat-tests.md#t11), [T12](docs/threat-tests.md#t12) |
 
-**Not covered.** The full list, 59 items by category, is in [docs/threat-model.md](docs/threat-model.md). The ones
+**Not covered.** The full list, 63 items by category, is in [docs/threat-model.md](docs/threat-model.md). The ones
 to know before you rely on this:
 
 - The operating system user that runs the tools, the schema owner and any database superuser are outside the

@@ -42,7 +42,14 @@ The server refuses to start:
 - with a setting outside its range.
 
 Messages name the variable, never its value. The server also refuses every call of a consumer whose DSN logs in as
-a Postgres superuser: a superuser is a member of every role, so it would read every scope.
+more than a consumer. The check runs on every connection, so a role changed while the server runs is refused at
+its next call. Refused:
+
+- a superuser (a member of every role, so it would read every scope), `BYPASSRLS`, `CREATEROLE`, `REPLICATION`;
+- a member, direct or not, of `mg_sync`, `mg_approver`, `mg_writer`, `pg_read_all_data` or `pg_write_all_data`;
+- the owner of schema `mg`, or a member of it.
+
+The client gets one fixed message; the log names the consumer and the reason.
 
 Session options in a DSN (`options=...`) are kept; the server's own (`statement_timeout`, and read-only
 transactions for the read tools) come last, so they win.
@@ -124,7 +131,7 @@ The process serves **one** consumer, opens no port and uses no token.
 - **The consumer cannot change.** It is fixed when the process starts. Nothing a client sends takes part in it:
   no tool has an argument for it, and request metadata is not read. The database records the role the process
   logged in as, as in HTTP mode.
-- **The same checks as over HTTP.** A superuser role is refused, every statement has the timeout, the read tools
+- **The same checks as over HTTP.** A role that is more than a consumer is refused, every statement has the timeout, the read tools
   run in read-only transactions, proposals go through the same validation, and the tools, their answers, the
   [error messages](#errors) and the [log line per call](#logging) are the same. `MG_HOST` and `PORT` are checked
   but not used.
@@ -333,7 +340,7 @@ reach a client.
 | `target_path is in an area where proposals are not allowed` | `error:forbidden_path` | the path policy says `forbidden` (`MG403`) |
 | `daily proposal limit reached for this consumer, retry tomorrow` | `error:daily_cap` | the consumer already made `daily_proposal_cap` proposals (default 30) in the last 24 hours (`MG429`) |
 | `the database rejected the input as invalid (check target_path, text length and base_hash)` | `error:invalid_input` | a constraint the server's own checks did not catch |
-| `this consumer is misconfigured on the server; contact the operator` | `error:privileged_role` | the consumer's DSN logs in as a superuser |
+| `this consumer is misconfigured on the server; contact the operator` | `error:privileged_role` | the consumer's DSN logs in as more than a consumer: a superuser, a privileged attribute, a tool role or the owner (see [Configuration](#configuration)) |
 | `internal error` | `error:internal` | anything else |
 | a validation message (see `propose`) | `rejected:validation` | the proposal was refused before the database |
 

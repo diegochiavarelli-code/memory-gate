@@ -105,6 +105,24 @@ def test_unwritten_requeue_and_release(db, capsys):
     assert code == 0 and state(db, pid) == ("approved", "queued", 5)
 
 
+def test_reject_after_a_failed_write_does_not_promise_that_nothing_was_written(db, capsys):
+    """A claim released while the writer was still alive ends as 'failed' with the block possibly in the note: the
+    message of a rejection must not say "it will not be written" then (the rejection of a pending one still does)."""
+    pending = propose(db, body="never approved")
+    _, out, _ = run_review(db, capsys, "reject", str(pending), "--revision", "1")
+    assert "it will not be written" in out
+
+    pid = propose(db, body="approved, claimed, released")
+    run_review(db, capsys, "approve", str(pid), "--revision", "1")
+    db.one("writer", "SELECT mg.claim(%s, 2)", (pid,))
+    db.run("admin", "UPDATE mg.settings SET value = '0' WHERE key = 'claim_timeout_minutes'")
+    assert run_review(db, capsys, "release", str(pid), "--revision", "3")[0] == 0
+    code, out, _ = run_review(db, capsys, "reject", str(pid), "--revision", "4")
+    assert code == 0 and state(db, pid)[0] == "rejected"
+    assert "it will not be written" not in out
+    assert "the writer will not try it again" in out and "may already be in the note" in out
+
+
 def test_hostile_text_is_neutralised_on_screen(db, capsys):
     pid = propose(db, body=HOSTILE, target="Projects/x\u202edm.md", source="src\x1b]0;t\x07")
     for argv in (["list"], ["show", str(pid)]):

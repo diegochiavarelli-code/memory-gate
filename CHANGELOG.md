@@ -28,6 +28,9 @@ The first version. Nothing has been published yet; this is what exists on `main`
   policy); secrets go to mode-600 files, and the server receives only a SCRAM-SHA-256 verifier. The schema files
   ship inside the package, the image installs from `uv.lock`, and `release.yml` publishes on a `v*` tag.
 - `memory-gate-sync`: one-way copy of a folder of Markdown notes into the database, with scopes by path prefix.
+  The folder is read through directory descriptors: a folder or file swapped for a symbolic link during a run is
+  never followed. A prefix must end with `/` (a folder) or `.md` (one note), and `default` must be written in the
+  scopes file.
 - `memory-gate-review`: terminal tool for the approver, with proposal text neutralised for the terminal.
 - `memory-gate-writer`: append-only writer with path checks that never follow symbolic links nor reach a folder
   through another spelling of its name, `base_hash` checks, crash recovery and one git commit per write.

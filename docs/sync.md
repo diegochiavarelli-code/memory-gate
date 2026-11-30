@@ -141,7 +141,8 @@ for the notes people edit by hand. See [operations.md](operations.md#scheduling)
 
 ## Known limitations
 
-Y1 to Y6 in the [threat model](threat-model.md#sync): every run reads the whole folder, the copy is one-way and
+Y1 to Y7 in the [threat model](threat-model.md#sync): every run reads the whole folder, the copy is one-way and
 the folder wins, a move or rename is a delete plus an insert, paths are case-sensitive in the database, only
-`title:` is read from the frontmatter and scope comes from the path only, and a file changed during the run may be
-copied half-written until the next run.
+`title:` is read from the frontmatter and scope comes from the path only, a file changed during the run may be
+copied half-written until the next run, and a note that grows past 1 MiB (the writer appends up to 16 MiB) is no
+longer copied.

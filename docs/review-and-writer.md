@@ -36,7 +36,12 @@ proposal changed since you looked at it (revision is now X, state S), run show a
 item (`approved/writing`). `release` works only once the claim is older than `claim_timeout_minutes` (default 15).
 
 With `--vault DIR`, `show` also says, read-only, whether the target note exists, whether its sha256 still matches
-the proposal's `base_hash`, and whether the writer would refuse the target path.
+the proposal's `base_hash`, and whether the writer would refuse the target path. Without it, `show` says that the
+note itself is not shown and not compared.
+
+After a write failed, `reject` answers "the writer will not try it again", not "it will not be written": when the
+failure was a released claim, the block may already be in the note (D8), and a rejection changes the record, not
+the vault.
 
 ### What the approver sees
 
@@ -48,12 +53,23 @@ letters that are drawn as nothing (Hangul fillers, the braille blank and a few m
 such as `\x1b`, `\u202e` or `\U000e0041`. Every line of the text is prefixed with `| `. A line longer than the
 terminal is cut by the tool itself, and its further rows are prefixed with `|~ `: left to the terminal, a long
 line would wrap into rows without a prefix, and a text padded with spaces could draw rows that look like the
-tool's own. So a proposal cannot hide part of itself or imitate the lines around it.
+tool's own. The labelled fields (`target_path`, `source` and the others) are cut the same way, with further rows
+that start with `~ ` under the value. Emoji and characters of ambiguous width count as two columns, so a row is
+cut early rather than late. So a proposal cannot hide part of itself or imitate the lines around it.
 
-`show` adds a warning when the text contains invisible or control characters, with their number; when it
-contains the writer's reserved marker or the heading of a block; and when it contains an HTML comment, which a
-Markdown viewer hides and an assistant reading the note still sees. The `source` field is free text from the
-consumer and is shown as such (`(stated by the consumer) ...`): it proves nothing about where a text comes from.
+`show` adds a warning:
+
+- when the text contains invisible or control characters, with their number;
+- when it contains the writer's reserved marker or the heading of a block;
+- when the text, the target path or the source contain right-to-left letters (Hebrew, Arabic): a terminal may
+  draw the digits and punctuation next to them in another order than they are stored;
+- when the text contains an HTML comment, which a Markdown viewer hides and an assistant reading the note still
+  sees;
+- when the target note is in a scope its author cannot read: once approved, the outcome tells the consumer that
+  the note exists and, if it sent a `base_hash`, whether that matches the note (D1).
+
+The `source` field is free text from the consumer and is shown as such (`(stated by the consumer) ...`): it
+proves nothing about where a text comes from.
 
 ### Exit codes
 
@@ -158,7 +174,11 @@ Writes are append-only. The approved text goes at the end of the target note, af
   when it is proposed and by the writer, so a proposal cannot fake a block or the visible heading of one. The check reads the text the way a person or a language model would: after
   compatibility normalisation, without invisible characters, combining marks, terminal escape sequences and
   whitespace, case folded, and with common look-alike dashes and letters (Cyrillic, Greek) folded to ASCII. So
-  `MEMORY-GATE: PROPOSAL=`, a fullwidth spelling or one split by zero-width characters is refused too.
+  `MEMORY-GATE: PROPOSAL=`, a fullwidth spelling or one split by zero-width characters is refused too. The same
+  holds for the text as a Markdown viewer would show it: character references (`&#40;`, `&lpar;`) decoded, and
+  emphasis, inline code, HTML tags and link addresses removed, so `**Added** via Memory Gate &#40;` is refused.
+  The heading is still text for people: what proves where a block came from is the pair of marker comments, the
+  record and, with git, the commit (W9).
 
 ### Failure reasons
 
@@ -219,10 +239,11 @@ unfinished claims. `--git` on a folder that is not inside a work tree, or withou
 ### Crash recovery
 
 If the note already holds the exact block of an item (marker, header line, same text), anywhere in the note,
-nothing is written again and the item is marked written; with git, a pending change of that note is committed
-first. If the note holds a block marked with the item's id whose text is not the item's (edited by hand, or a
-marker typed in), the item fails `block_altered`: a second block with the same id would be wrong, and so would
-calling it written. This covers:
+nothing is written again and the item is marked written. With git, an uncommitted note is committed first only
+when the block is the whole difference from its last commit; when the difference holds anything else (someone's
+edit next to the block), the item fails `target_uncommitted` and a person commits. If the note holds a block
+marked with the item's id whose text is not the item's (edited by hand, or a marker typed in), the item fails
+`block_altered`: a second block with the same id would be wrong, and so would calling it written. This covers:
 
 - a crash after the claim and before the write: the next run resumes the claim and writes;
 - a crash between the write and `mark_written`: the next run finds the block and only records it;
