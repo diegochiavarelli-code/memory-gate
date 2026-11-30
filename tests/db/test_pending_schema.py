@@ -43,7 +43,8 @@ def test_a_notifier_gets_one_row_per_consumer_with_count_and_oldest_time(db, not
 def test_only_pending_proposals_are_counted(db, notifier):
     db.run("admin", "INSERT INTO mg.policy_rules VALUES ('Journal/log/', 'auto_approve')")
     approved, rejected, waiting = propose(db), propose(db), propose(db)
-    propose(db, target="Journal/log/today.md")  # decided by the policy: it never waits for a person
+    # Decided by the policy, because this proposer reads no reserved scope: it never waits for a person.
+    propose(db, target="Journal/log/today.md")
     db.one("approver", "SELECT mg.decide(%s, 'approved', 1)", (approved,))
     db.one("approver", "SELECT mg.decide(%s, 'rejected', 1)", (rejected,))
     assert [(c, n) for c, n, _ in summary(db)] == [(db.role("proposer"), 1)]

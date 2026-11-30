@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import psycopg2
 import pytest
+
+from memory_gate import admin
 
 INSUFFICIENT_PRIVILEGE = "42501"
 CHECK_VIOLATION = "23514"
@@ -179,6 +182,110 @@ def test_longest_matching_prefix_wins(db):
     }
     for target, expected in cases.items():
         assert db.one("admin", "SELECT mg.category(%s)", (target,)) == expected, target
+
+
+# A rule names a folder (it ends with "/") or one note (it ends with ".md"), in the shape of the start of a target
+# path. Characters a file must not hold raw are written with chr().
+GOOD_PREFIXES = ["Finance/", "a/", "Journal/assistant-log/", "MEMORY_POLICY.md", "Notes/Read me.MD", "x.Md", ".md",
+                 "caf" + chr(0xE9) + "/", "a.md/", ".hidden/", "a'; DROP TABLE mg.notes; --/", "x" * 499 + "/",
+                 "Fin" + chr(0x200B) + "ance/"]
+BAD_PREFIXES = [
+    "inbox", "Finance", "Journal/log", "a.txt", "a.mdx", "a.md ", "a.md.", "Finance/" + chr(0x200B),  # no ending
+    "/", "/abs/", "a//", "a//b/", "./", "./a/", "a/./b/", ".",  # absolute, or an empty or "." segment
+    "../a/", "a/../b/", "a..b/", "a" + chr(92) + "b/",  # what no target path can contain
+    "a\nb/", "a" + chr(0x1B) + "[2K/", "a" + chr(0x7F) + "/", "a" + chr(0x85) + "/", "a" + chr(0x2028) + "/",
+    "a" + chr(0x2029) + ".md",  # control characters, as in proposals_target_path_shape
+    "", "x" * 500 + "/",  # the length, as before
+]
+
+
+@pytest.mark.parametrize("prefix", GOOD_PREFIXES)
+def test_a_policy_prefix_that_is_a_folder_or_a_note_is_accepted(db, prefix):
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES (%s, 'forbidden')", (prefix,))
+    assert admin.check_policy_prefix(prefix) == prefix  # the command accepts what the database accepts
+
+
+@pytest.mark.parametrize("prefix", BAD_PREFIXES)
+def test_a_policy_prefix_that_is_neither_is_refused_by_the_database_and_by_the_command(db, prefix, raises_pg):
+    with raises_pg(CHECK_VIOLATION) as info:
+        db.run("admin", "INSERT INTO mg.policy_rules VALUES (%s, 'auto_approve')", (prefix,))
+    earlier_check = not 1 <= len(prefix) <= 500 or prefix.startswith("/")  # the two conditions of the column itself
+    assert info.value.diag.constraint_name == (
+        "policy_rules_path_prefix_check" if earlier_check else "policy_rules_path_prefix_shape")
+    with raises_pg(CHECK_VIOLATION):  # and a rule cannot be turned into one
+        db.run("admin", "INSERT INTO mg.policy_rules VALUES ('Kept/', 'forbidden')")
+        db.run("admin", "UPDATE mg.policy_rules SET path_prefix = %s WHERE path_prefix = 'Kept/'", (prefix,))
+    assert db.run("admin", "SELECT path_prefix FROM mg.policy_rules") == [("Kept/",)]
+    with pytest.raises(admin.AdminRefused):
+        admin.check_policy_prefix(prefix)
+
+
+def test_a_folder_rule_does_not_cover_a_sibling_whose_name_starts_the_same(db, raises_pg):
+    with raises_pg(CHECK_VIOLATION):  # as a raw string it covered inbox-private/ and inbox.md too
+        db.run("admin", "INSERT INTO mg.policy_rules VALUES ('inbox', 'auto_approve')")
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES ('inbox/', 'auto_approve'), ('Log.md', 'forbidden')")
+    cases = {
+        "inbox/x.md": "auto_approve",
+        "INBOX/sub/x.md": "auto_approve",
+        "inbox-private/x.md": "needs_approval",
+        "inboxes/x.md": "needs_approval",
+        "inbox.md": "needs_approval",
+        "Log.md": "forbidden",
+        "log.MD": "forbidden",
+        "Logbook.md": "needs_approval",
+        "Log.md.old.md": "forbidden",  # a note rule is still matched as a prefix: it covers what goes on after it
+    }
+    for target, expected in cases.items():
+        assert db.one("admin", "SELECT mg.category(%s)", (target,)) == expected, target
+    pid = propose(db, "proposer", target="inbox-private/x.md")
+    assert db.run("admin", "SELECT decision, execution FROM mg.outcomes WHERE proposal_id = %s", (pid,)) == [
+        ("pending", "none")]
+
+
+def _apply_expecting_refusal(db):
+    with pytest.raises(psycopg2.Error) as info:
+        db.apply_schema()
+    db.run("admin", "ROLLBACK")  # the file's own BEGIN left the session in a failed transaction
+    return info.value
+
+
+def test_applying_the_schema_stops_on_a_stored_rule_of_another_shape_and_rewrites_nothing(db):
+    shape = "SELECT convalidated FROM pg_constraint WHERE conname = 'policy_rules_path_prefix_shape'"
+    assert db.run("admin", shape) == [(True,)]
+    # A database from before the constraint, with two rules it would refuse and one it accepts.
+    db.run("admin", "ALTER TABLE mg.policy_rules DROP CONSTRAINT policy_rules_path_prefix_shape")
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES ('inbox', 'auto_approve'), ('Finance/', 'forbidden'), "
+                    "(%s, 'forbidden')", ("odd" + chr(0x1B) + "[2K" + chr(0xE9),))
+    before = db.run("admin", "SELECT path_prefix, category FROM mg.policy_rules ORDER BY 1")
+
+    error = _apply_expecting_refusal(db)
+    assert error.pgcode == CHECK_VIOLATION
+    assert error.diag.message_primary == ("mg.policy_rules: 2 rule(s) name neither a folder nor a note: "
+                                          "'inbox' (auto_approve), 'odd?[2K?' (forbidden)")
+    assert "end with '/'" in error.diag.message_detail and "'?' stands for" in error.diag.message_detail
+    assert "Nothing was changed" in error.diag.message_hint and "'inbox/'" in error.diag.message_hint
+    assert chr(0x1B) not in str(error) and chr(0xE9) not in str(error)  # nothing raw reaches the owner's terminal
+    # Nothing was rewritten or removed, the file rolled back whole, and the rule still means what it meant.
+    assert db.run("admin", "SELECT path_prefix, category FROM mg.policy_rules ORDER BY 1") == before
+    assert db.run("admin", shape) == []
+    assert db.one("admin", "SELECT mg.category('inbox-private/x.md')") == "auto_approve"
+
+    # The owner decides what each rule was meant to be, and the schema applies.
+    db.run("admin", "DELETE FROM mg.policy_rules WHERE path_prefix <> 'Finance/'")
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES ('inbox/', 'auto_approve')")
+    db.apply_schema()
+    assert db.run("admin", shape) == [(True,)]
+    assert db.one("admin", "SELECT mg.category('inbox-private/x.md')") == "needs_approval"
+
+
+def test_the_refusal_names_at_most_ten_rules_and_counts_them_all(db):
+    db.run("admin", "ALTER TABLE mg.policy_rules DROP CONSTRAINT policy_rules_path_prefix_shape")
+    db.run("admin", "INSERT INTO mg.policy_rules SELECT 'rule' || lpad(i::text, 2, '0'), 'forbidden' "
+                    "FROM generate_series(1, 12) i")
+    message = _apply_expecting_refusal(db).diag.message_primary
+    assert message.startswith("mg.policy_rules: 12 rule(s) name neither a folder nor a note: 'rule01' (forbidden), ")
+    assert message.endswith("'rule10' (forbidden), ...") and "rule11" not in message
+    assert db.one("admin", "SELECT count(*) FROM mg.policy_rules") == 12
 
 
 def test_my_proposals_shows_only_own(db):

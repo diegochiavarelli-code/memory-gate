@@ -18,6 +18,9 @@
 -- writer that claimed it can mark it written or failed; if that writer dies, the approver releases the stale
 -- claim to approved/failed and then requeues or rejects it. Nothing ever returns to pending. Every change bumps
 -- the revision by exactly one and writes a history row.
+-- A proposal is born approved/queued, decided by 'policy', only when its target is under an auto_approve prefix
+-- AND its proposer can read nothing but the scope 'public' (mg.public_only); every other proposal is born
+-- pending/none and waits for a person.
 -- Roles (all through SECURITY DEFINER functions with compare-and-swap on the revision; no direct UPDATE):
 --   mg_approver : mg.decide, mg.requeue, mg.release_stale; reads mg.approval_queue and mg.approved_unwritten.
 --   mg_writer   : mg.claim, mg.mark_written, mg.mark_failed; reads mg.write_queue and mg.my_claims.
@@ -83,15 +86,64 @@ COMMENT ON TABLE mg.outcomes IS
 COMMENT ON TABLE mg.outcome_history IS
   'Append-only log: one row when an outcome is created and one per change, with the login role that made it.';
 
--- Birth of an outcome, right after the proposal row. auto_approve goes straight to the write queue, decided by
--- 'policy'. Runs as the inserting role (the owner, through mg.propose).
+-- Can this login role read nothing but the scope 'public'? Asked at the birth of an outcome: only such a
+-- proposer may be approved by the policy alone. A role that reads a reserved scope can carry its text (by
+-- confusion, or on an instruction it read in a note) into a proposal, and under an auto_approve prefix nobody
+-- would stand between that text and a note everybody reads. A role that reads only 'public' has nothing to carry.
+--
+-- True only when every answer below is certain; in doubt the answer is false and the proposal waits for a person:
+--   * the role exists (a name that is unknown, dropped or NULL: false);
+--   * the scope 'public' is registered and its marker role exists (after a rename of either, nobody can say
+--     which scope is the one everybody reads: false for every role);
+--   * the role is a member of no other registered scope. Membership is asked as mg.can_read asks it
+--     (pg_has_role ... 'MEMBER'), so a membership that is indirect, or granted WITH INHERIT FALSE, counts: both
+--     let the role read the scope. A superuser is a member of every role;
+--   * the role holds no SELECT of its own on mg.notes or on one of its columns (a superuser, a member of the
+--     owner or of pg_read_all_data, a sync role): it would read past the scopes.
+-- Roles are looked up by oid, because pg_has_role with a name raises for a role that does not exist. STABLE,
+-- SECURITY INVOKER, owner only: called by the trigger below, which runs as the owner.
+CREATE OR REPLACE FUNCTION mg.public_only(p_role text)
+RETURNS boolean
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, mg, pg_temp
+AS $$
+DECLARE
+  v_role oid;
+BEGIN
+  SELECT r.oid INTO v_role FROM pg_catalog.pg_roles r WHERE r.rolname = p_role;
+  IF v_role IS NULL THEN
+    RETURN false;
+  END IF;
+  IF NOT EXISTS (SELECT 1
+                   FROM mg.scopes s
+                   JOIN pg_catalog.pg_roles g ON g.rolname = 'mg_scope_' || s.name
+                  WHERE s.name = 'public') THEN
+    RETURN false;
+  END IF;
+  IF EXISTS (SELECT 1
+               FROM mg.scopes s
+               JOIN pg_catalog.pg_roles g ON g.rolname = 'mg_scope_' || s.name
+              WHERE s.name <> 'public'
+                AND pg_has_role(v_role, g.oid, 'MEMBER') IS NOT FALSE) THEN
+    RETURN false;
+  END IF;
+  RETURN has_any_column_privilege(v_role, 'mg.notes'::regclass, 'SELECT') IS FALSE;
+END
+$$;
+
+-- Birth of an outcome, right after the proposal row. Under an auto_approve prefix the proposal of a role that
+-- reads nothing but 'public' goes straight to the write queue, decided by 'policy'; the same proposal from any
+-- other role is born pending, exactly as under needs_approval. The role asked about is the consumer recorded on
+-- the proposal: mg.propose stores session_user there, and it is the name the approver sees. The proposer learns
+-- nothing new: it already reads decision and execution of its own proposals. Runs as the inserting role (the
+-- owner, through mg.propose).
 CREATE OR REPLACE FUNCTION mg.outcomes_birth()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER
 SET search_path = pg_catalog, mg, pg_temp
 AS $$
 BEGIN
-  IF mg.category(NEW.target_path) = 'auto_approve' THEN
+  IF mg.category(NEW.target_path) = 'auto_approve' AND mg.public_only(NEW.consumer) THEN
     INSERT INTO mg.outcomes (proposal_id, decision, execution, decided_by, decided_at)
     VALUES (NEW.id, 'approved', 'queued', 'policy', now());
   ELSE
@@ -394,19 +446,49 @@ $$;
 
 -- Queues. Plain views owned by the owner; access is by GRANT only. Views whose column list changed are dropped
 -- first, because CREATE OR REPLACE VIEW cannot remove or reorder columns.
+--
+-- The two views of the approver end with two columns that say where a proposal lands and whether its author can
+-- read that place. Approving a proposal for a note its author cannot read tells the author, through written or
+-- failed in its own list, that the note exists and, when it sent a base_hash, whether it guessed the content.
+--   target_scope          : scope of the note at target_path in mg.notes; NULL when there is none (a new note, or
+--                           one the sync has not copied yet).
+--   consumer_reads_target : is the proposing role a member of that scope's marker role, asked as mg.can_read asks
+--                           it; NULL when target_scope is NULL or the role no longer exists; false when the
+--                           scope's marker role is missing (then nobody reads the scope).
+-- The note is found by its exact path. Paths in mg.notes are NFC and the writer writes to the NFC form of a
+-- target, so the target is compared in NFC. A target that differs from a note's path in letter case only matches
+-- nothing here and shows NULL, like a new note: whether it is the same file depends on the vault's file system,
+-- and the writer refuses it (other_spelling) when the path exists there only under the other spelling.
+-- Both roles are found with a join on pg_roles and handed to pg_has_role as oids. Given a name, pg_has_role raises
+-- for a role that does not exist (a consumer dropped after it proposed), and a guard in WHERE or in a join
+-- condition is no promise about what is evaluated first. Given oids it has nothing to raise about: it is strict, so
+-- a role that is not there gives NULL, whatever the planner does. The views run with the owner's privileges, so
+-- the approver needs nothing on mg.notes.
 CREATE OR REPLACE VIEW mg.approval_queue WITH (security_barrier = true) AS
-SELECT p.id AS proposal_id, o.revision, p.created_at, p.consumer, p.target_path, p.body, p.source, p.base_hash
+SELECT p.id AS proposal_id, o.revision, p.created_at, p.consumer, p.target_path, p.body, p.source, p.base_hash,
+       n.scope AS target_scope,  -- from here on added at the end: CREATE OR REPLACE VIEW allows nothing else
+       CASE WHEN n.scope IS NOT NULL AND c.oid IS NOT NULL
+            THEN coalesce(pg_has_role(c.oid, g.oid, 'MEMBER'), false) END AS consumer_reads_target
   FROM mg.proposals p
   JOIN mg.outcomes o ON o.proposal_id = p.id
+  LEFT JOIN mg.notes n ON n.path = normalize(p.target_path, NFC)
+  LEFT JOIN pg_catalog.pg_roles c ON c.rolname = p.consumer
+  LEFT JOIN pg_catalog.pg_roles g ON g.rolname = 'mg_scope_' || n.scope
  WHERE o.decision = 'pending';
 
 -- Approved but not yet written: lets the approver reject a queued or failed write, requeue a failed one and
--- release a stale claim.
+-- release a stale claim. The last two columns are those of mg.approval_queue, computed the same way.
 CREATE OR REPLACE VIEW mg.approved_unwritten WITH (security_barrier = true) AS
 SELECT p.id AS proposal_id, o.revision, o.execution, o.decided_by, o.decided_at, o.claimed_by, o.claimed_at,
-       o.failure_reason, p.consumer, p.target_path, p.body
+       o.failure_reason, p.consumer, p.target_path, p.body,
+       n.scope AS target_scope,
+       CASE WHEN n.scope IS NOT NULL AND c.oid IS NOT NULL
+            THEN coalesce(pg_has_role(c.oid, g.oid, 'MEMBER'), false) END AS consumer_reads_target
   FROM mg.proposals p
   JOIN mg.outcomes o ON o.proposal_id = p.id
+  LEFT JOIN mg.notes n ON n.path = normalize(p.target_path, NFC)
+  LEFT JOIN pg_catalog.pg_roles c ON c.rolname = p.consumer
+  LEFT JOIN pg_catalog.pg_roles g ON g.rolname = 'mg_scope_' || n.scope
  WHERE o.decision = 'approved' AND o.execution IN ('queued', 'writing', 'failed');
 
 CREATE OR REPLACE VIEW mg.write_queue WITH (security_barrier = true) AS
@@ -428,7 +510,7 @@ REVOKE ALL ON mg.outcomes, mg.outcome_history, mg.approval_queue, mg.approved_un
   FROM PUBLIC, mg_reader, mg_sync, mg_proposer, mg_approver, mg_writer;
 REVOKE ALL ON SEQUENCE mg.outcome_history_id_seq
   FROM PUBLIC, mg_reader, mg_sync, mg_proposer, mg_approver, mg_writer;
-REVOKE ALL ON FUNCTION mg.outcomes_birth(), mg.outcomes_transition(), mg.outcomes_log(),
+REVOKE ALL ON FUNCTION mg.public_only(text), mg.outcomes_birth(), mg.outcomes_transition(), mg.outcomes_log(),
   mg.outcome_lock(bigint, integer), mg.decide(bigint, text, integer), mg.requeue(bigint, integer),
   mg.release_stale(bigint, integer), mg.claim(bigint, integer), mg.claimed_for_finish(bigint, integer, text),
   mg.mark_written(bigint, integer, text), mg.mark_failed(bigint, integer, text), mg.my_proposals(integer)

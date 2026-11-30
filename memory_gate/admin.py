@@ -166,8 +166,19 @@ def parse_scopes(raw: str | None, *, public: bool = True) -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
-def check_policy_prefix(prefix: str) -> str:
-    """The shape mg.policy_rules accepts, plus what no target path can contain. The value is not repeated."""
+# The last two conditions of the CHECK policy_rules_path_prefix_shape (schema/002_proposals.sql), same patterns.
+_PREFIX_EMPTY_SEGMENT = re.compile(r"(^|/)\.?/")
+_PREFIX_END = re.compile(r"(/|\.[mM][dD])\Z")
+
+
+def check_policy_prefix(prefix: str, *, removing: bool = False) -> str:
+    """The shape mg.policy_rules accepts (its CHECK constraints), refused here first so that the message can say
+    how to write the prefix. The value is not repeated.
+
+    A rule matches every target path that starts with its text, so it must name a folder (`Journal/log/`) or one
+    note (`Journal/log.md`): written as `inbox`, it would also cover `inbox-private/`. With `removing`, only what
+    no stored rule can hold is refused: a rule stored before the database asked for this shape stops the schema
+    from being applied until it is gone, so `policy unset` must still be able to name it."""
     if not isinstance(prefix, str) or not 1 <= len(prefix) <= MAX_POLICY_PREFIX:
         raise AdminRefused(f"invalid prefix: 1 to {MAX_POLICY_PREFIX} characters")
     if prefix.startswith("/"):
@@ -176,6 +187,15 @@ def check_policy_prefix(prefix: str) -> str:
         raise AdminRefused("invalid prefix: no '..' and no '\\' (no target path can contain them)")
     if any(unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") for ch in prefix):
         raise AdminRefused("invalid prefix: it contains a control character, a line separator or a lone surrogate")
+    if removing:
+        return prefix
+    if _PREFIX_EMPTY_SEGMENT.search(prefix):
+        raise AdminRefused("invalid prefix: it has an empty or '.' segment (write 'Folder/Sub/', not 'Folder//Sub/' "
+                           "or './Folder/')")
+    if not _PREFIX_END.search(prefix):
+        raise AdminRefused("invalid prefix: end it with '/' for a folder and everything below it (Journal/log/), or "
+                           "with '.md' for one note (Journal/log.md). A rule covers every path that starts with its "
+                           "text: without the ending, a rule for 'inbox' would also cover 'inbox-private/'")
     return prefix
 
 
@@ -740,7 +760,7 @@ def policy_set(conn: Any, prefix: str, category: str, out: Callable[[str], None]
 
 
 def policy_unset(conn: Any, prefix: str, out: Callable[[str], None]) -> None:
-    check_policy_prefix(prefix)
+    check_policy_prefix(prefix, removing=True)
     with transaction(conn) as cur:
         cur.execute("DELETE FROM mg.policy_rules WHERE path_prefix = %s RETURNING category", (prefix,))
         removed = cur.fetchone()
@@ -853,7 +873,8 @@ def _parser() -> argparse.ArgumentParser:
 
     policy = area("policy", "the path policy of proposals (mg.policy_rules)")
     rule = command(policy, "set", "set the category of a path prefix; the longest matching prefix wins")
-    rule.add_argument("prefix", metavar="PREFIX", help="relative to the vault root, for example Finance/")
+    rule.add_argument("prefix", metavar="PREFIX", help="relative to the vault root: a folder ending with '/', for "
+                                                       "example Finance/, or one note ending with '.md'")
     rule.add_argument("category", metavar="CATEGORY", help="one of: " + ", ".join(CATEGORIES))
     unset = command(policy, "unset", "remove the rule of a path prefix")
     unset.add_argument("prefix", metavar="PREFIX")
@@ -867,7 +888,7 @@ def check_arguments(args: argparse.Namespace) -> None:
     if area == "scope" and command == "add":
         check_scope_name(args.name)
     elif area == "policy" and command in ("set", "unset"):
-        check_policy_prefix(args.prefix)
+        check_policy_prefix(args.prefix, removing=command == "unset")
         if command == "set" and args.category not in CATEGORIES:
             raise AdminRefused(f"invalid CATEGORY: one of {', '.join(CATEGORIES)}")
     elif area in ("consumer", "service") and command in ("add", "rotate", "disable"):
