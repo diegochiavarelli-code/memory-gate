@@ -4,7 +4,7 @@ The tests need a disposable PostgreSQL 16+ server. The admin DSN is read from MG
 variable is missing or the server does not answer, every database test is skipped (or fails, when
 MG_TEST_REQUIRE_DB is set, as in CI).
 
-Each test gets a fresh database with a random name, with the three schema files applied twice (to prove they
+Each test gets a fresh database with a random name, with the four schema files applied twice (to prove they
 can be re-applied). Login roles for the test consumers are created once per session with random names and
 random passwords generated at runtime. At the end the databases, the login roles and any project role that did
 not exist before the session are dropped. Roles are cluster-wide, so use a dedicated test server.
@@ -25,7 +25,7 @@ from psycopg2 import sql
 ADMIN_DSN_ENV = "MG_TEST_ADMIN_DSN"
 REQUIRE_DB_ENV = "MG_TEST_REQUIRE_DB"
 SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schema"
-SCHEMA_FILES = ("001_core.sql", "002_proposals.sql", "003_outcomes.sql")
+SCHEMA_FILES = ("001_core.sql", "002_proposals.sql", "003_outcomes.sql", "004_pending.sql")
 
 # Logical test consumers and the group roles they belong to.
 MEMBERSHIPS: dict[str, tuple[str, ...]] = {
@@ -206,6 +206,29 @@ def db(cluster):
         with server.cursor() as cur:
             cur.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
         server.close()
+
+
+@pytest.fixture
+def notifier(db):
+    """A LOGIN role that is a member of mg_notifier only, known to `db` as "notifier" for one test; yields its name.
+
+    It is not one of MEMBERSHIPS on purpose: the standing roles describe a deployment without a notifier, which is
+    normal, and the verifier tests count the login roles they know.
+    """
+    role, password = f"mgt_notifier_{secrets.token_hex(4)}", secrets.token_urlsafe(24)
+    db.run("admin", sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE mg_notifier").format(
+        sql.Identifier(role), sql.Literal(password)))
+    db.cluster.logins["notifier"] = (role, password)
+    try:
+        yield role
+    finally:
+        conn = db._conns.pop("notifier", None)
+        if conn is not None:
+            conn.close()
+        del db.cluster.logins["notifier"]
+        # DROP OWNED also takes back what a test granted to the role itself in this database.
+        db.run("admin", sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+        db.run("admin", sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
 
 
 @pytest.fixture

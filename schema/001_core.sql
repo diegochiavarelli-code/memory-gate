@@ -1,7 +1,7 @@
 -- 001_core.sql -- Memory Gate: schema, roles, settings, scopes, notes and the scoped read path.
 --
 -- Apply as the role that will own every Memory Gate object (a dedicated owner with CREATEROLE is recommended;
--- a superuser also works). Apply 001, 002, 003 in this order. Every file can be re-applied: objects are created
+-- a superuser also works). Apply 001, 002, 003, 004 in this order. Every file can be re-applied: objects are created
 -- with IF NOT EXISTS / CREATE OR REPLACE, roles in DO blocks, seed rows with ON CONFLICT DO NOTHING, and the
 -- privileges of the project roles are revoked and granted again on every run.
 --

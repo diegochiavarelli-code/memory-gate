@@ -30,8 +30,9 @@ if [ "$(psql -d postgres -qtAc "SELECT 1 FROM pg_catalog.pg_database WHERE datna
   psql -d postgres -q -v ON_ERROR_STOP=1 -c 'CREATE DATABASE memorygate'
 fi
 
-echo "init: schema 001-003, scopes, demo roles"
+echo "init: schema 001-004, scopes, demo roles"
 psql -d memorygate -q -o /dev/null -v ON_ERROR_STOP=1 \
-  -f /schema/001_core.sql -f /schema/002_proposals.sql -f /schema/003_outcomes.sql -f /init/demo.sql
+  -f /schema/001_core.sql -f /schema/002_proposals.sql -f /schema/003_outcomes.sql -f /schema/004_pending.sql \
+  -f /init/demo.sql
 
 echo "init: done"

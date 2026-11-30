@@ -1,7 +1,8 @@
 # Operations
 
 What it takes to run Memory Gate for real: a checklist, what to schedule, what to watch, and what to do when
-something goes wrong. Operations are manual in v0.1: there is no installer, no dashboard and no notification.
+something goes wrong. Operations are manual in v0.1: there is no installer and no dashboard, and Memory Gate
+sends no notification itself (a scheduled job can tell you that a proposal waits, with a tool of your own).
 
 Values in `<angle brackets>` are yours to fill in. Role names such as `vault_owner` are examples.
 
@@ -9,8 +10,9 @@ Values in `<angle brackets>` are yours to fill in. Role names such as `vault_own
 
 - [ ] PostgreSQL 16 or later, one Memory Gate database per cluster (roles are cluster-wide).
 - [ ] A dedicated owner role with `CREATEROLE` that is **not** a superuser applies the schema.
-- [ ] One LOGIN role per consumer, and one each for the sync, the approver and the writer. No shared roles, no
-      superusers, no connection pooler that shares a login.
+- [ ] One LOGIN role per consumer, and one each for the sync, the approver and the writer (and for the job that
+      watches the approval queue, if it does not run as the approver). No shared roles, no superusers, no
+      connection pooler that shares a login.
 - [ ] No LOGIN role has a name that starts with `mg_`: the verifier treats every `mg_*` role as a group.
 - [ ] One random bearer token per consumer, at least 32 characters.
 - [ ] The server listens on `127.0.0.1` behind a reverse proxy that terminates TLS and limits request rate and
@@ -21,7 +23,8 @@ Values in `<angle brackets>` are yours to fill in. Role names such as `vault_own
 - [ ] An expected file for the verifier describes every consumer; `memory-gate-verify --strict` exits 0.
 - [ ] Sync, writer, verifier, backup, restore test and linter are scheduled, and a failed job reaches a person.
 - [ ] The database backup and the vault have separate backups, both stored like the vault itself.
-- [ ] A person looks at `memory-gate-review list` regularly: nothing announces a new proposal.
+- [ ] `memory-gate-pending` is scheduled and its line reaches the approver, or a person looks at
+      `memory-gate-review list` regularly: Memory Gate itself announces nothing.
 
 ## Installing
 
@@ -38,7 +41,8 @@ As the owner (`OWNER_DSN` is `postgresql://vault_owner:<owner password>@<host>:5
 repository root:
 
 ```sh
-psql "$OWNER_DSN" -v ON_ERROR_STOP=1 -f schema/001_core.sql -f schema/002_proposals.sql -f schema/003_outcomes.sql
+psql "$OWNER_DSN" -v ON_ERROR_STOP=1 -f schema/001_core.sql -f schema/002_proposals.sql \
+  -f schema/003_outcomes.sql -f schema/004_pending.sql
 ```
 
 Then the scopes and the login roles, still as the owner. `kit/MEMORY_POLICY.example.md` keeps this list as a
@@ -60,6 +64,9 @@ GRANT CONNECT ON DATABASE memorygate TO alice, bob, vault_sync, vault_approver, 
 A password typed in a `CREATE ROLE` statement can end up in the shell history and in the server log. Create the
 role without one and set it with `\password <role>` in `psql` if that matters to you.
 
+A role for the job that tells the approver that proposals wait is optional; see
+[Being told that a proposal waits](#being-told-that-a-proposal-waits).
+
 ### Package
 
 Python 3.12 or later. From a checkout:
@@ -69,10 +76,10 @@ uv sync --no-dev
 .venv/bin/memory-gate-verify --help
 ```
 
-The five commands are then in `.venv/bin/`: `memory-gate`, `memory-gate-sync`, `memory-gate-review`,
-`memory-gate-writer` and `memory-gate-verify`. The examples below assume that folder is on the `PATH` of the user
-that runs them. Other ways: `pip install .` into an environment of your own, or the `Dockerfile` (the default
-target is the server; the `tools` target adds git for the writer).
+The six commands are then in `.venv/bin/`: `memory-gate`, `memory-gate-sync`, `memory-gate-review`,
+`memory-gate-writer`, `memory-gate-verify` and `memory-gate-pending`. The examples below assume that folder is on
+the `PATH` of the user that runs them. Other ways: `pip install .` into an environment of your own, or the
+`Dockerfile` (the default target is the server; the `tools` target adds git for the writer).
 
 ### Tokens
 
@@ -146,8 +153,8 @@ memory-gate-verify --strict
 
 ## Scheduling
 
-Sync, writer and verifier run once and exit. Example crontab; each `.env` file holds `NAME=value` lines and is
-mode 600:
+Sync, writer, verifier and the pending check run once and exit. Example crontab; each `.env` file holds
+`NAME=value` lines and is mode 600:
 
 ```sh
 # m h dom mon dow   command
@@ -155,6 +162,7 @@ mode 600:
 2-59/10 * * * *  set -a; . /etc/memory-gate/sync.env; set +a; memory-gate-sync
 30 6 * * *       set -a; . /etc/memory-gate/verify.env; set +a; memory-gate-verify --strict || echo "Memory Gate verify FAILED"
 0 7 * * 1        python3 /opt/memory-gate/kit/lint/vault_lint.py --vault /srv/vault --config /etc/memory-gate/lint.toml || echo "Memory Gate lint has findings"
+*/15 8-19 * * 1-5  /usr/local/bin/mg-pending-notify
 ```
 
 | Job | How often | Why |
@@ -162,6 +170,7 @@ mode 600:
 | `memory-gate-writer` | every few minutes | approved proposals reach the vault. Add `--require-base-hash` to fail additions to an existing note that do not name the version they were written against |
 | `memory-gate-sync` | after the writer, and as often as people edit notes | the database copy follows the folder; a written block is readable after the next sync |
 | `memory-gate-verify --strict` | daily, and after every change to roles or grants | drift is noticed |
+| `memory-gate-pending`, in a script that delivers its line ([below](#being-told-that-a-proposal-waits)) | every few minutes, in the hours when someone can answer | a waiting proposal reaches the approver. It keeps no state: the job says so again on every run until the queue is empty |
 | `kit/backup/mg_backup.sh` | daily | proposals and decisions exist only in the database |
 | `kit/backup/mg_restore_test.sh` | monthly, and after every PostgreSQL upgrade | a backup that was never restored is a hope |
 | `kit/lint/vault_lint.py` | weekly | the vault still follows its schema |
@@ -171,13 +180,94 @@ Backup scheduling, with systemd and launchd examples, is in
 [`kit/backup/README.md`](../kit/backup/README.md#scheduling). The server needs no access to the vault folder; the
 sync needs to read it; only the writer's user needs to write it.
 
+### Being told that a proposal waits
+
+`memory-gate-pending` ([reference](review-and-writer.md#knowing-that-something-waits)) prints one line and exits
+10 when proposals wait, 0 when none does. It sends nothing: a job runs it and hands the line to a tool you
+already have.
+
+**The role.** As the owner, give the job a login that can count the queue and do nothing else:
+
+```sql
+CREATE ROLE vault_notifier LOGIN PASSWORD '<password>' IN ROLE mg_notifier;
+GRANT CONNECT ON DATABASE memorygate TO vault_notifier;
+```
+
+Name it in the expected file (`notifier = "vault_notifier"` under `[roles]`) and run `memory-gate-verify
+--strict`. Its DSN goes in `/etc/memory-gate/pending.env`, mode 600, as `MG_PENDING_DSN=postgresql://...`. The
+approver's own DSN works there too, without a new role, when the job runs where the approver's environment file
+already is. A job on another machine, or one that talks to a third party, should not carry a login that can
+approve.
+
+**The job.** A script, so that the crontab line holds no address and no secret:
+
+```sh
+#!/bin/sh
+# /usr/local/bin/mg-pending-notify: silent unless proposals wait or the check itself fails.
+set -a; . /etc/memory-gate/pending.env; set +a
+line=$(memory-gate-pending --older-than 10)
+status=$?
+[ "$status" -eq 0 ] && exit 0
+[ "$status" -eq 10 ] || line="Memory Gate: the pending check failed (exit $status)"
+# ... then one of the three recipes below, which reads "$line"
+```
+
+`--older-than 10` leaves alone what was filed in the last ten minutes, for an approver who is already at the
+terminal. The job repeats its line on every run while something waits. To be told only when the line changes (a
+proposal arrived or was decided), put this before the recipe, with a path the job's user can write:
+
+```sh
+last=/var/lib/memory-gate/pending.last
+[ "$line" = "$(cat "$last" 2>/dev/null)" ] && exit 0
+printf '%s\n' "$line" > "$last"
+```
+
+**Recipe 1, mail**, with any `mail` command that reads the text on standard input:
+
+```sh
+printf '%s\n' "$line" | mail -s "Memory Gate: proposals wait" approver@example.com
+```
+
+**Recipe 2, a chat webhook.** The address of an incoming webhook is a secret: whoever has it can post. Keep it in
+a file that only the job's user can read, in curl's own configuration format, so that it is on no command line
+(the process list shows those) and in no crontab (cron logs each line it runs). `/etc/memory-gate/webhook.curl`,
+mode 600, holds one line:
+
+```
+url = "https://chat.example.com/hooks/<the secret part>"
+```
+
+```sh
+printf '%s' "$line" \
+  | python3 -c 'import json, sys; print(json.dumps({"text": sys.stdin.read()}))' \
+  | curl --silent --fail --max-time 20 --config /etc/memory-gate/webhook.curl \
+      --header 'Content-Type: application/json' --data-binary @- >/dev/null 2>&1 \
+  || echo "Memory Gate: the chat notification failed" >&2
+```
+
+curl's answer and its error messages are thrown away, because an error message can quote the address; the job
+reports only that the delivery failed. `{"text": ...}` is the body most chat webhooks take: adjust it to yours.
+
+**Recipe 3, a desktop notification**, for a job that runs in the approver's own session (a systemd user timer on
+Linux, a launchd agent on macOS; a system crontab has no desktop to talk to). No address is involved:
+
+```sh
+notify-send "Memory Gate" "$line"
+osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Memory Gate"' -e 'end run' "$line"
+```
+
+The first line is for Linux, the second for macOS. In all three the DSN stays in the environment file and never
+on a command line. What leaves the machine is the line: role names of consumers, counts and a time, never the
+text or the target of a proposal, which the job's role cannot read.
+
 ## Upgrading
 
 1. Back up the database and run the restore test.
 2. Update the code (`git pull`, then `uv sync --no-dev`, or rebuild the image).
-3. Re-apply the three schema files as the owner, with the same command as for installing. Each file runs in one
+3. Re-apply the four schema files as the owner, with the same command as for installing. Each file runs in one
    transaction and can be re-applied: settings and data are kept, and the privileges of the `mg_*` groups are
-   reset to the documented values. Memberships of your login roles are not touched.
+   reset to the documented values. Memberships of your login roles are not touched. A database that has only
+   the first three files fails the verifier: `mg_notifier` and its grants are part of the matrix.
 4. Restart the server.
 5. Run `memory-gate-verify --strict`.
 
@@ -193,7 +283,7 @@ A grant added by hand to an `mg_*` group does not survive step 3. That is intend
 | rejected tokens | server log: `access denied: missing or invalid bearer token`; the proxy's 401 and 429 counts | they come in bursts |
 | the sync | its exit code (1 is incomplete, 2 is refused) and `walk_errors`, `skipped_*` in its summary | exit code not 0, or the last good run is old |
 | the writer | its exit code and `failed=`, `errors=` in its summary | exit code 1, or failures |
-| the queues | `memory-gate-review list` and `memory-gate-review unwritten` | proposals wait longer than you promised; an item stays `writing` or `failed` |
+| the queues | `memory-gate-review list` and `memory-gate-review unwritten`; exit code 10 of `memory-gate-pending --older-than <minutes>` for the first | proposals wait longer than you promised; an item stays `writing` or `failed` |
 | the wall | exit code of `memory-gate-verify --strict` | not 0 |
 | backups | age of the newest `mg-backup-*` folder; the monthly restore test | older than two days; a `FAIL` line |
 | the vault | exit code of the linter | findings you cannot explain |
@@ -293,6 +383,8 @@ expected. Then:
    REVOKE ALL ON DATABASE memorygate FROM PUBLIC;
    GRANT CONNECT ON DATABASE memorygate TO alice, bob, vault_sync, vault_approver, vault_writer;
    ```
+
+   Add `vault_notifier` to the list if you have one.
 
 3. Run `memory-gate-sync` to bring the notes up to date from the vault folder.
 4. Run `memory-gate-verify --strict`.

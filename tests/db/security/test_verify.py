@@ -461,7 +461,7 @@ def test_the_verifier_passes_with_a_dedicated_owner_that_is_not_a_superuser(note
         conn.autocommit = True
         owned = type(notes)(cluster=notes.cluster, name=name, admin=conn)
         try:
-            for file in ("001_core.sql", "002_proposals.sql", "003_outcomes.sql"):
+            for file in ("001_core.sql", "002_proposals.sql", "003_outcomes.sql", "004_pending.sql"):
                 owned.run("admin", (schema / file).read_text(encoding="utf-8"))
             for scope in ("finance", "journal"):  # their marker roles exist already: roles are cluster-wide
                 owned.run("admin", "SELECT mg.scope_add(%s)", (scope,))

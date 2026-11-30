@@ -6,7 +6,8 @@ Configuration (environment):
                                verifier only reads: every session it opens is read-only.
     MG_VERIFY_EXPECTED         TOML file with what the deployment should look like: each consumer's login role, the
                                scopes it may read and whether it may propose, and the login roles of the sync, the
-                               approver and the writer (format in docs/verify.md, example in demo/expected.toml).
+                               approver, the writer and, when there is one, the notifier (format in docs/verify.md,
+                               example in demo/expected.toml).
     MG_CONSUMER_<NAME>_DSN     optional, per consumer of the expected file: run live probes as that consumer (the
                                same variables the server uses; *_TOKEN variables are ignored).
 
@@ -25,9 +26,10 @@ Checks, each one PASS, FAIL or WARN with a short neutral line:
                   configured role holds nothing in mg beyond its expected groups, and a role the file does not name
                   holds nothing beyond the mg_* roles it is a member of (the owner and superusers apart)
     memberships   each consumer's mg_scope_* memberships (direct and inherited) equal the expected scopes; it is in
-                  mg_reader, in mg_proposer only if expected, and never in mg_sync, mg_approver or mg_writer; the
-                  sync, approver and writer roles hold their own group (other mg_* roles: WARN, FAIL with
-                  --strict); login roles holding mg_* roles that the file does not name: WARN (FAIL with --strict)
+                  mg_reader, in mg_proposer only if expected, and never in mg_sync, mg_approver, mg_writer or
+                  mg_notifier; the sync, approver, writer and notifier roles hold their own group (other mg_*
+                  roles: WARN, FAIL with --strict); login roles holding mg_* roles that the file does not name:
+                  WARN (FAIL with --strict)
     probes        for each consumer with a DSN: it logs in as the expected role; per scope, the number of notes it
                   sees in mg.readable_notes is 0 for every scope it may not read; mg.can_read agrees; direct reads
                   of mg.notes, the proposals, the outcomes and the queues are refused with insufficient privilege;
@@ -58,9 +60,11 @@ from .terminal import neutralise
 PASS, FAIL, WARN = "PASS", "FAIL", "WARN"
 EXIT_OK, EXIT_FAILED, EXIT_CONFIG = 0, 1, 2
 
-CORE_GROUPS = ("mg_reader", "mg_sync", "mg_proposer", "mg_approver", "mg_writer")
+CORE_GROUPS = ("mg_reader", "mg_sync", "mg_proposer", "mg_approver", "mg_writer", "mg_notifier")
 SCOPE_PREFIX = "mg_scope_"
-SERVICE_GROUPS = {"sync": "mg_sync", "approver": "mg_approver", "writer": "mg_writer"}
+# Kinds of login role the expected file may name under [roles], each with its one group. Every kind is optional:
+# a deployment without a notifier role (the pending job run with the approver's login, or not at all) is normal.
+SERVICE_GROUPS = {"sync": "mg_sync", "approver": "mg_approver", "writer": "mg_writer", "notifier": "mg_notifier"}
 _SCOPE_NAME = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
 _CONSUMER_NAME = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 
@@ -101,6 +105,7 @@ EXPECTED_PRIVILEGES: dict[str, frozenset[str]] = {
         "EXECUTE on mg.decide(bigint,text,integer)",
         "EXECUTE on mg.requeue(bigint,integer)",
         "EXECUTE on mg.release_stale(bigint,integer)",
+        "EXECUTE on mg.pending_summary(integer)",
     }),
     "mg_writer": frozenset({
         "USAGE on schema mg",
@@ -109,6 +114,11 @@ EXPECTED_PRIVILEGES: dict[str, frozenset[str]] = {
         "EXECUTE on mg.claim(bigint,integer)",
         "EXECUTE on mg.mark_written(bigint,integer,text)",
         "EXECUTE on mg.mark_failed(bigint,integer,text)",
+    }),
+    # Counts and timestamps of the approval queue, for a scheduled job: one function and nothing else.
+    "mg_notifier": frozenset({
+        "USAGE on schema mg",
+        "EXECUTE on mg.pending_summary(integer)",
     }),
 }
 
@@ -141,6 +151,7 @@ FORBIDDEN_FUNCTIONS = (
     "mg.decide(bigint,text,integer)", "mg.requeue(bigint,integer)", "mg.release_stale(bigint,integer)",
     "mg.claim(bigint,integer)", "mg.mark_written(bigint,integer,text)", "mg.mark_failed(bigint,integer,text)",
     f"mg.upsert_note(text,text,text,text,{_TS})", "mg.scope_add(text,text)", "mg.category(text)",
+    "mg.pending_summary(integer)",
 )
 PROPOSE_FUNCTIONS = ("mg.propose(text,text,text,text,text)", "mg.my_proposals(integer)")
 INSUFFICIENT_PRIVILEGE = "42501"
@@ -179,7 +190,7 @@ class ConsumerSpec:
 @dataclass(frozen=True)
 class Expected:
     consumers: tuple[ConsumerSpec, ...]
-    services: dict[str, tuple[str, ...]] = field(default_factory=dict)  # sync/approver/writer -> login roles
+    services: dict[str, tuple[str, ...]] = field(default_factory=dict)  # a kind of SERVICE_GROUPS -> login roles
 
     @property
     def roles(self) -> set[str]:
@@ -235,8 +246,8 @@ def parse_expected(data: Mapping[str, Any]) -> Expected:
         raise VerifyConfigError("expected file: [roles] must be a table")
     extra = set(raw_roles) - set(SERVICE_GROUPS)
     if extra:
-        raise VerifyConfigError(f"expected file: roles: unknown key(s) {', '.join(sorted(extra))} (expected sync, "
-                                "approver, writer)")
+        raise VerifyConfigError(f"expected file: roles: unknown key(s) {', '.join(sorted(extra))} (expected "
+                                f"{', '.join(SERVICE_GROUPS)})")
     services: dict[str, tuple[str, ...]] = {}
     for kind, value in raw_roles.items():
         values = [value] if isinstance(value, str) else value
@@ -750,11 +761,10 @@ def check_memberships(cur: Any, expected: Expected, catalog: Catalog, report: Re
         else:
             ok = "mg_proposer" not in oids or not _member(cur, role, oids["mg_proposer"], "MEMBER")
             report.add(ok, area, "is not in mg_proposer, as expected", "is in mg_proposer, but not expected to")
-        forbidden = [g for g in ("mg_sync", "mg_approver", "mg_writer") if g in oids
-                     and _member(cur, role, oids[g], "MEMBER")]
+        forbidden = [g for g in SERVICE_GROUPS.values() if g in oids and _member(cur, role, oids[g], "MEMBER")]
         other = [n for n, oid in oids.items() if n.startswith("mg_") and n not in CORE_GROUPS
                  and not n.startswith(SCOPE_PREFIX) and _member(cur, role, oid, "MEMBER")]
-        report.add(not forbidden and not other, area, "is not in mg_sync, mg_approver or mg_writer",
+        report.add(not forbidden and not other, area, "is not in mg_sync, mg_approver, mg_writer or mg_notifier",
                    f"is also in {_names(forbidden + other)}")
 
     for kind, group in SERVICE_GROUPS.items():
@@ -857,7 +867,7 @@ def probe_consumer(spec: ConsumerSpec, dsn: str, catalog: Catalog, report: Repor
         propose = [f for f in PROPOSE_FUNCTIONS if executable(f)]
         propose_ok = len(propose) == len(PROPOSE_FUNCTIONS) if spec.propose else not propose
         report.add(not others and propose_ok, area,
-                   "cannot execute the functions of the approver, the writer, the sync or the owner; "
+                   "cannot execute the functions of the approver, the writer, the sync, the notifier or the owner; "
                    + ("may propose" if spec.propose else "may not propose"),
                    "; ".join(p for p in (
                        f"may execute {_names(others, 4)}" if others else "",

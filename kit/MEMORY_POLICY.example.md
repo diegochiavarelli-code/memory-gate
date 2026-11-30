@@ -28,7 +28,9 @@ One row per assistant. Each has its own bearer token and its own database login 
 | carol | `carol` | `public` | no |
 
 Other roles: sync `vault_sync`, approver `vault_approver` (used by `<the one person who approves>`),
-writer `vault_writer`. Nobody else holds an `mg_*` role.
+writer `vault_writer`. Nobody else holds an `mg_*` role. If the job that tells the approver about waiting
+proposals (`memory-gate-pending`) gets a login of its own, it is a member of `mg_notifier` only and is named here
+and in `expected.toml` (`notifier = "<role>"`); otherwise it runs with `vault_approver`.
 
 The SQL that makes the database match this table (run as the owner; choose the passwords):
 
@@ -60,8 +62,10 @@ matching prefix wins, case ignored; no match means `needs_approval`).
 | `Journal/assistant-log/` | `auto_approve` | low stakes, and every proposer may read `public` anyway |
 
 Everything else needs a person: `memory-gate-review list`, `show ID`, then `approve` or `reject` with the revision
-shown. `policy_rules.example.sql` holds exactly these rows; applying it makes the table equal to them and prints
-how many rows it had to remove, add or change (zero and zero when nothing drifted):
+shown. `<the approver>` learns that something waits from `<a scheduled memory-gate-pending, or a look at the list
+every working day>`: the line it sends holds consumer names, counts and a time, never the text of a proposal.
+`policy_rules.example.sql` holds exactly these rows; applying it makes the table equal to them and prints how many
+rows it had to remove, add or change (zero and zero when nothing drifted):
 
 ```sh
 psql "$OWNER_DSN" -v ON_ERROR_STOP=1 -f policy_rules.sql                           # apply
