@@ -459,8 +459,8 @@ def test_the_release_workflow_runs_on_tags_only_with_the_permissions_each_job_ne
     # what a release runs: check that the new tag or commit exists, then update the list.
     assert sorted(set(re.findall(r"uses: (\S+)", text))) == [
         "actions/checkout@v7",
-        "actions/download-artifact@v4",
-        "actions/upload-artifact@v4",
+        "actions/download-artifact@v8",
+        "actions/upload-artifact@v7",
         "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d",
         "pypa/gh-action-pypi-publish@release/v1",
     ]

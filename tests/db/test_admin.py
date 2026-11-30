@@ -29,7 +29,7 @@ import hostile
 from conftest import _connect
 from memory_gate import admin, config, roles, verify
 
-CORE_GROUPS = ("mg_reader", "mg_sync", "mg_proposer", "mg_approver", "mg_writer")
+CORE_GROUPS = ("mg_reader", "mg_sync", "mg_proposer", "mg_approver", "mg_writer", "mg_notifier")
 
 
 @dataclass
@@ -812,8 +812,8 @@ def test_service_add_for_each_kind_and_the_tools_accept_their_role(owned):
         name: kind for kind, name in made.items()}
     assert not any(line.startswith(tuple(made.values())) for line in owned.ok("consumer", "list").out)
 
-    result = owned.run("service", "add", "notifier", owned.name("n"))
-    assert result.code == 2 and "invalid KIND: one of sync, approver, writer" in result.err
+    result = owned.run("service", "add", "owner", owned.name("n"))
+    assert result.code == 2 and "invalid KIND: one of sync, approver, writer, notifier" in result.err
 
     # rotate finds the kind from the role, and writes the same variable.
     name = made["writer"]
@@ -830,17 +830,17 @@ def test_service_add_for_each_kind_and_the_tools_accept_their_role(owned):
 
 def test_a_new_service_kind_is_one_row(owned, monkeypatch):
     """What the next kind of tool needs: a row in SERVICE_KINDS. The command line, the file and the list follow."""
-    group = f"mg_{owned.scope('notifier')}"  # dropped with the other roles of the test
+    group = f"mg_{owned.scope('indexer')}"  # dropped with the other roles of the test
     owned.as_owner(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(group)))
-    variable = "MG_" + "NOTIFIER_DSN"  # not a variable of the package yet: built here, so the docs test agrees
-    monkeypatch.setitem(admin.SERVICE_KINDS, "notifier", admin.ServiceKind(group, variable))
-    name = owned.name("notifier")
-    result = owned.ok("service", "add", "notifier", name)
-    assert result.out[-1] == f'notifier = "{name}"'
-    values = owned.env_file(owned.folder / f"mg-notifier-{name}.env")
+    variable = "MG_" + "INDEXER_DSN"  # not a variable of the package yet: built here, so the docs test agrees
+    monkeypatch.setitem(admin.SERVICE_KINDS, "indexer", admin.ServiceKind(group, variable))
+    name = owned.name("indexer")
+    result = owned.ok("service", "add", "indexer", name)
+    assert result.out[-1] == f'indexer = "{name}"'
+    values = owned.env_file(owned.folder / f"mg-indexer-{name}.env")
     assert list(values) == [variable] and owned.groups(name) == {group}
-    assert any(line.split()[:4] == [name, "yes", "yes", "notifier"] for line in owned.ok("service", "list").out)
-    assert "notifier" in owned.run("service", "add", "--help").text
+    assert any(line.split()[:4] == [name, "yes", "yes", "indexer"] for line in owned.ok("service", "list").out)
+    assert "indexer" in owned.run("service", "add", "--help").text
 
 
 def test_host_and_port_can_be_overridden_in_the_written_dsn(owned):
