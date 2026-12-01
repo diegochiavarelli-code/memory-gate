@@ -14,7 +14,8 @@ The first version. Nothing has been published yet; this is what exists on `main`
   `mg_notifier`.
 - Immutable proposals with idempotency keys, a path policy (`needs_approval`, `auto_approve`, `forbidden`) and a
   daily cap per consumer. A policy rule names a folder (`Name/`) or one note (`Name.md`), and `auto_approve`
-  decides alone only for a proposer that reads nothing but the scope `public`.
+  decides alone only for a proposer that reads nothing but the scope `public`. One rule per folder or note:
+  a second one in another spelling (letter case, Unicode form) is refused.
 - Outcomes with a revision-checked state machine, a claim for the writer, and an append-only history.
 - Every file can be re-applied, by a dedicated owner that is not a superuser.
 

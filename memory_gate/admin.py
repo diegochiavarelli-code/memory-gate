@@ -503,6 +503,10 @@ def apply_schema(conn: Any, out: Callable[[str], None], *, keep_public: bool = F
                            "you: see the rules with 'policy list', remove each one that does not end with '/' or "
                            "'.md' with 'policy unset PREFIX', add it again in the form you mean with 'policy set', "
                            "then apply the schema again")
+                elif getattr(exc.diag, "constraint_name", None) == "policy_rules_folded_key":
+                    why = (". Two stored policy rules name the same folder or note in two spellings (letter case "
+                           "or Unicode form), and no rule is chosen for you: see the rules with 'policy list', "
+                           "remove one of each pair with 'policy unset PREFIX', then apply the schema again")
                 raise Failed(f"{name} was not applied (rolled back) and the files after it were not attempted; "
                              f"the files before it are in place and can be applied again{why}") from None
             out(f"applied {name}")
@@ -756,6 +760,13 @@ def policy_set(conn: Any, prefix: str, category: str, out: Callable[[str], None]
     with transaction(conn) as cur:
         cur.execute("SELECT r.category FROM mg.policy_rules r WHERE r.path_prefix = %s", (prefix,))
         before = cur.fetchone()
+        # One rule per folder or note, whatever its spelling (the unique key policy_rules_folded_key). Asked here
+        # for a message a person can act on; the stored prefix is not repeated, `policy list` shows it.
+        cur.execute("SELECT count(*) FROM mg.policy_rules r WHERE r.path_prefix <> %s "
+                    "AND lower(normalize(r.path_prefix, NFC)) = lower(normalize(%s, NFC))", (prefix, prefix))
+        if cur.fetchone()[0]:
+            raise AdminRefused("another rule names the same folder or note in another spelling (letter case or "
+                               "Unicode form): see `policy list`, then change that rule or unset it first")
         cur.execute("INSERT INTO mg.policy_rules (path_prefix, category) VALUES (%s, %s) "
                     "ON CONFLICT (path_prefix) DO UPDATE SET category = EXCLUDED.category", (prefix, category))
     was = "new rule" if before is None else f"was {before[0]}"

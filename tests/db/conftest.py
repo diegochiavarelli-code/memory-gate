@@ -180,12 +180,11 @@ def cluster(admin_params):
         admin.close()
 
 
-@pytest.fixture
-def db(cluster):
+def _fresh_database(cluster, options: str = ""):
     name = f"mg_test_{secrets.token_hex(6)}"
     server = _connect(cluster.admin_params)
     with server.cursor() as cur:
-        cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        cur.execute(sql.SQL("CREATE DATABASE {} " + options).format(sql.Identifier(name)))
     database = Database(cluster=cluster, name=name, admin=_connect(cluster.admin_params, dbname=name))
     try:
         database.apply_schema()
@@ -206,6 +205,18 @@ def db(cluster):
         with server.cursor() as cur:
             cur.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
         server.close()
+
+
+@pytest.fixture
+def db(cluster):
+    yield from _fresh_database(cluster)
+
+
+@pytest.fixture
+def db_c(cluster):
+    """Like `db`, in a database whose locale is C: there lower() folds ASCII letters only, whatever the locale of
+    the server the suite runs on. For what must hold in such a database too."""
+    yield from _fresh_database(cluster, "TEMPLATE template0 LOCALE_PROVIDER libc LC_COLLATE 'C' LC_CTYPE 'C'")
 
 
 @pytest.fixture

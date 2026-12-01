@@ -177,7 +177,8 @@ memory-gate-admin policy list
 
 The longest matching prefix wins; a path that matches none needs approval. A rule applies to proposals made after
 it is set. A prefix ends with `/` (a folder and everything below it) or with `.md` (that one note); anything
-else is refused. `auto_approve` writes without a person, only for a consumer that reads nothing but `public` (any
+else is refused, and so is a second rule for the same folder or note in another spelling (letter case, Unicode
+form). `auto_approve` writes without a person, only for a consumer that reads nothing but `public` (any
 other consumer's proposal still waits), and prints a warning: use it only for paths every proposer may read anyway
 ([D1](threat-model.md#known-limitations)). If you keep the policy as a file
 ([`kit/policy_rules.example.sql`](../kit/policy_rules.example.sql) makes the table equal to the file), change the

@@ -614,6 +614,15 @@ def test_public_only_is_false_in_every_doubt(db, login):
     # Roles that read mg.notes past the scopes: every row, or the key columns of every row.
     assert public_only(db, login("readall", "mg_proposer", "mg_scope_public", "pg_read_all_data")) is False
     assert public_only(db, db.role("sync")) is False
+    # ... and roles that would after SET ROLE: a membership WITH INHERIT FALSE gives no privilege until then.
+    owner = db.one("admin", "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'mg'")
+    for label, group in (("lazysync", "mg_sync"), ("lazyall", "pg_read_all_data"), ("lazyowner", owner)):
+        role = login(label, "mg_proposer", "mg_scope_public")
+        assert public_only(db, role) is True, group
+        db.run("admin", sql.SQL("GRANT {} TO {} WITH INHERIT FALSE").format(sql.Identifier(group),
+                                                                             sql.Identifier(role)))
+        assert db.one("admin", "SELECT has_any_column_privilege(%s, 'mg.notes', 'SELECT')", (role,)) is False
+        assert public_only(db, role) is False, group
     # A proposal recorded for a role that does not exist (only the owner can insert one) waits; nothing raises.
     db.run("admin", AUTO_RULE)
     db.run("admin", "INSERT INTO mg.proposals (consumer, body, target_path) VALUES ('mgt_no_such_role', 'x', %s)",

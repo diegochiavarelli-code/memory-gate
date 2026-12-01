@@ -976,14 +976,43 @@ def test_a_prefix_without_its_ending_is_refused_with_the_way_to_write_it(owned):
            "one note (Journal/log.md)" in result.err
     owned.ok("policy", "set", "Journal/log/", "auto_approve")
     owned.ok("policy", "set", "Journal/log.md", "forbidden")
-    owned.ok("policy", "set", "Journal/Log.MD", "forbidden")
+    owned.ok("policy", "set", "Journal/Other.MD", "forbidden")
     assert {r[0] for r in owned.sql("SELECT path_prefix FROM mg.policy_rules")} == {
-        "Journal/Log.MD", "Journal/log.md", "Journal/log/"}
+        "Journal/Other.MD", "Journal/log.md", "Journal/log/"}
     # What the command lets through the database accepts, and what the database refuses the command refused first.
     for prefix in ("inbox", "a//", "a/./b/"):
         with pytest.raises(psycopg2.Error) as info:
             owned.as_owner("INSERT INTO mg.policy_rules VALUES (%s, 'forbidden')", (prefix,))
         assert info.value.pgcode == "23514" and owned.run("policy", "set", prefix, "forbidden").code == 2
+
+
+def test_policy_set_refuses_a_second_rule_for_the_same_folder_or_note_in_another_spelling(owned):
+    owned.ok("policy", "set", "Inbox/", "auto_approve")
+    owned.ok("policy", "set", "Journal/log.md", "forbidden")
+    for prefix in ("inbox/", "INBOX/", "Journal/Log.MD"):
+        result = owned.run("policy", "set", prefix, "forbidden")
+        assert result.code == 2 and "in another spelling" in result.err and "policy list" in result.err
+        # The database refuses it as well, for whoever writes the table directly.
+        with pytest.raises(psycopg2.Error) as info:
+            owned.as_owner("INSERT INTO mg.policy_rules VALUES (%s, 'forbidden')", (prefix,))
+        assert info.value.pgcode == "23505"
+    assert owned.sql("SELECT path_prefix, category FROM mg.policy_rules ORDER BY 1") == [
+        ("Inbox/", "auto_approve"), ("Journal/log.md", "forbidden")]
+    # The same spelling is the same rule: its category changes.
+    assert owned.ok("policy", "set", "Inbox/", "forbidden").out[0].endswith(
+        "(was auto_approve); it applies to proposals made from now on")
+
+
+def test_rules_stored_in_two_spellings_stop_schema_apply_until_the_owner_removes_one(owned):
+    owned.as_owner("DROP INDEX mg.policy_rules_folded_key")  # a database from before the key
+    owned.as_owner("INSERT INTO mg.policy_rules VALUES ('Inbox/', 'auto_approve'), ('inbox/', 'forbidden')")
+    result = owned.run("schema", "apply")
+    assert result.code == 1 and "002_proposals.sql was not applied (rolled back)" in result.err
+    assert "sqlstate=23505" in owned.caplog.text
+    assert "in two spellings" in result.err and "policy unset PREFIX" in result.err and "nbox" not in result.err
+    owned.ok("policy", "unset", "Inbox/")
+    owned.ok("schema", "apply")
+    assert owned.sql("SELECT mg.category('INBOX/x.md')") == [("forbidden",)]
 
 
 def test_a_rule_stored_before_the_shape_was_asked_stops_schema_apply_until_the_owner_rewrites_it(owned):

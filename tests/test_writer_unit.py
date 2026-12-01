@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +21,7 @@ from memory_gate.writer import (
     ends_with_block,
     find_block,
     inspect,
+    is_block,
     locate,
     render_block,
     separator,
@@ -366,6 +368,57 @@ def test_what_the_writer_creates_does_not_depend_on_the_umask(vault, mask):
         made = vault / target
         assert (made.stat().st_mode & 0o777) == note
         assert [(p.stat().st_mode & 0o777) for p in (made.parent.parent, made.parent)] == [folder, folder]
+
+
+def test_a_folder_created_in_a_set_group_id_vault_keeps_the_bit(vault):
+    """In a vault shared through a group, the set-group-ID bit of a folder gives what is created in it the
+    vault's group. mkdir inherits it on Linux; a chmod with the permission bits alone cleared it again."""
+    vault.chmod(0o2770)
+    if not vault.stat().st_mode & stat.S_ISGID:
+        pytest.skip("this file system does not keep the set-group-ID bit")
+    v = Vault(vault)
+    try:
+        v.apply(item(target="Shared/sub/n.md"), WHEN)
+    finally:
+        v.close()
+    for folder in (vault / "Shared", vault / "Shared/sub"):
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o2770, folder.name
+    note = vault / "Shared/sub/n.md"
+    assert stat.S_IMODE(note.stat().st_mode) == 0o660 and note.stat().st_gid == vault.stat().st_gid
+
+
+def test_folders_created_for_a_write_that_then_fails_are_taken_back(vault, monkeypatch):
+    calls = []
+
+    def fail_on_the_second(fd, mode, special):
+        calls.append(mode)
+        if len(calls) == 2:
+            raise OSError("no")
+        os.fchmod(fd, mode)
+
+    monkeypatch.setattr(writer, "_chmod_folder", fail_on_the_second)
+    before = len(os.listdir("/dev/fd"))
+    v = Vault(vault)
+    try:
+        with pytest.raises(OSError):
+            v.apply(item(target="New/sub/deep/n.md"), WHEN)
+    finally:
+        v.close()
+    assert len(calls) == 2 and not (vault / "New").exists()
+    assert len(os.listdir("/dev/fd")) == before  # no descriptor left open
+
+
+def test_is_block_is_the_block_and_nothing_else():
+    body = "First paragraph.\n\nSecond paragraph."
+    block = render_block(5, body, "alice", WHEN)
+    closing = block[block.rindex("<!--"):]
+    assert is_block(block, 5, body)
+    assert not is_block(block, 6, body) and not is_block(block, 5, body + " changed")
+    assert not is_block("\n" + block, 5, body) and not is_block(block + "more\n", 5, body)
+    # The block, someone's text, then a copy of the body and of the closing line: the end looks right, the whole
+    # is more than the block.
+    assert not is_block(block + "\nSomeone's line.\n\n" + body + "\n" + closing, 5, body)
+    assert not is_block(block.replace("## Added via Memory Gate", "## Added by hand"), 5, body)
 
 
 @pytest.mark.parametrize(

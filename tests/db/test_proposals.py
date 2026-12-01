@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import unicodedata
+
 import psycopg2
 import pytest
 
@@ -9,6 +11,7 @@ from memory_gate import admin
 
 INSUFFICIENT_PRIVILEGE = "42501"
 CHECK_VIOLATION = "23514"
+UNIQUE_VIOLATION = "23505"
 FORBIDDEN = "MG403"
 CAP_REACHED = "MG429"
 APPEND_ONLY = "MG405"
@@ -391,3 +394,76 @@ def test_a_retry_at_the_cap_boundary_gets_its_proposal_not_the_cap(db):
         assert {r[0] for r in results} == {"ok"}, (attempt, results)
         assert len({r[1] for r in results}) == 1
     assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 3
+
+
+# ------------------------------------------------- one rule per folder or note, whatever its spelling or locale
+
+E_ACUTE, COMBINING_ACUTE = chr(0xC9), chr(0x301)  # precomposed capital E with acute; the accent alone
+
+
+def test_a_decomposed_capital_cannot_dodge_a_rule_where_lower_folds_ascii_only(db_c, raises_pg):
+    """In a database of locale C, lower-casing before normalising turned 'E' + accent into a small letter and left
+    the precomposed capital alone: the two forms of one folder name stopped matching, and the longer `forbidden`
+    rule lost to the `auto_approve` rule around it."""
+    db = db_c
+    assert db.one("admin", "SELECT lower(%s)", (E_ACUTE,)) == E_ACUTE  # the premise: only ASCII folds here
+    composed, decomposed = f"Inbox/{E_ACUTE}lite/", f"Inbox/E{COMBINING_ACUTE}lite/"
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES ('Inbox/', 'auto_approve'), (%s, 'forbidden')", (composed,))
+    for folder in (composed, decomposed):
+        assert db.one("admin", "SELECT mg.category(%s)", (folder + "x.md",)) == "forbidden", folder.encode()
+        with raises_pg("MG403"):
+            propose(db, "proposer", target=folder + "x.md")
+    # A rule typed in decomposed form (a file manager's spelling) covers the composed paths as well.
+    db.run("admin", "DELETE FROM mg.policy_rules")
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES (%s, 'forbidden')", (decomposed,))
+    assert db.one("admin", "SELECT mg.category(%s)", (composed + "x.md",)) == "forbidden"
+    assert db.one("admin", "SELECT mg.category(%s)", (f"Inbox/{E_ACUTE}lite.md",)) == "needs_approval"
+
+
+def test_the_longest_rule_is_the_longest_as_compared_not_as_typed(db):
+    """An outer rule typed in decomposed form has more characters than an inner rule typed composed."""
+    syllable = chr(0xAC01)  # one Hangul syllable, three characters when decomposed
+    outer = unicodedata.normalize("NFD", syllable * 3) + "/"
+    inner = syllable * 3 + "/x/"
+    assert len(outer) > len(inner)
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES (%s, 'auto_approve'), (%s, 'forbidden')", (outer, inner))
+    assert db.one("admin", "SELECT mg.category(%s)", (inner + "n.md",)) == "forbidden"
+    assert db.one("admin", "SELECT mg.category(%s)", (syllable * 3 + "/n.md",)) == "auto_approve"
+
+
+@pytest.mark.parametrize("first, second", [
+    ("Inbox/", "inbox/"),
+    ("Notes/Log.md", "notes/log.MD"),
+    (f"Caf{chr(0xE9)}/", f"Cafe{COMBINING_ACUTE}/"),
+])
+def test_two_rules_for_one_folder_or_note_in_two_spellings_are_refused(db, first, second, raises_pg):
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES (%s, 'auto_approve')", (first,))
+    with raises_pg(UNIQUE_VIOLATION):
+        db.run("admin", "INSERT INTO mg.policy_rules VALUES (%s, 'forbidden')", (second,))
+    assert db.run("admin", "SELECT path_prefix, category FROM mg.policy_rules") == [(first, "auto_approve")]
+
+
+def test_applying_the_schema_stops_on_stored_rules_that_differ_only_in_spelling_and_chooses_none(db):
+    key = "SELECT count(*) FROM pg_indexes WHERE schemaname = 'mg' AND indexname = 'policy_rules_folded_key'"
+    assert db.one("admin", key) == 1
+    db.run("admin", "DROP INDEX mg.policy_rules_folded_key")  # a database from before the key
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES ('Inbox/', 'auto_approve'), ('inbox/', 'forbidden'), "
+                    "('Finance/', 'forbidden'), (%s, 'forbidden'), (%s, 'auto_approve')",
+           (f"Caf{chr(0xE9)}/", f"Cafe{COMBINING_ACUTE}/"))
+    before = db.run("admin", "SELECT path_prefix, category FROM mg.policy_rules ORDER BY 1")
+
+    error = _apply_expecting_refusal(db)
+    assert error.pgcode == UNIQUE_VIOLATION and error.diag.constraint_name == "policy_rules_folded_key"
+    message = error.diag.message_primary
+    assert message.startswith("mg.policy_rules: 4 rule(s) name a folder or a note that another rule names in "
+                              "another spelling: ")
+    assert "'Inbox/' (auto_approve)" in message and "'inbox/' (forbidden)" in message and "Finance" not in message
+    assert chr(0xE9) not in str(error) and COMBINING_ACUTE not in str(error)
+    assert "no rule is chosen for you" in error.diag.message_hint
+    assert db.run("admin", "SELECT path_prefix, category FROM mg.policy_rules ORDER BY 1") == before
+    assert db.one("admin", key) == 0
+
+    db.run("admin", "DELETE FROM mg.policy_rules WHERE path_prefix IN ('Inbox/', %s)", (f"Cafe{COMBINING_ACUTE}/",))
+    db.apply_schema()
+    assert db.one("admin", key) == 1
+    assert db.one("admin", "SELECT mg.category('INBOX/x.md')") == "forbidden"

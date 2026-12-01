@@ -98,8 +98,10 @@ COMMENT ON TABLE mg.outcome_history IS
 --   * the role is a member of no other registered scope. Membership is asked as mg.can_read asks it
 --     (pg_has_role ... 'MEMBER'), so a membership that is indirect, or granted WITH INHERIT FALSE, counts: both
 --     let the role read the scope. A superuser is a member of every role;
---   * the role holds no SELECT of its own on mg.notes or on one of its columns (a superuser, a member of the
---     owner or of pg_read_all_data, a sync role): it would read past the scopes.
+--   * neither the role nor any role it is a member of holds SELECT on mg.notes or on one of its columns (a
+--     superuser, a member of the owner or of pg_read_all_data, a sync role): it would read past the scopes.
+--     Membership is asked with 'MEMBER' here too: one granted WITH INHERIT FALSE gives no privilege until the
+--     role says SET ROLE, and then it gives them all.
 -- Roles are looked up by oid, because pg_has_role with a name raises for a role that does not exist. STABLE,
 -- SECURITY INVOKER, owner only: called by the trigger below, which runs as the owner.
 CREATE OR REPLACE FUNCTION mg.public_only(p_role text)
@@ -127,7 +129,10 @@ BEGIN
                 AND pg_has_role(v_role, g.oid, 'MEMBER') IS NOT FALSE) THEN
     RETURN false;
   END IF;
-  RETURN has_any_column_privilege(v_role, 'mg.notes'::regclass, 'SELECT') IS FALSE;
+  RETURN NOT EXISTS (SELECT 1
+                       FROM pg_catalog.pg_roles x
+                      WHERE has_any_column_privilege(x.oid, 'mg.notes'::regclass, 'SELECT') IS NOT FALSE
+                        AND pg_has_role(v_role, x.oid, 'MEMBER') IS NOT FALSE);
 END
 $$;
 

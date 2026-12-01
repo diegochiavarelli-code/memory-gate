@@ -40,6 +40,18 @@ def test_a_notifier_gets_one_row_per_consumer_with_count_and_oldest_time(db, not
     assert [r[0] for r in summary(db)] == sorted(rows)  # a stable order, by consumer
 
 
+def test_the_rows_come_in_the_byte_order_of_the_names_whatever_the_locale(db, notifier, login):
+    """'_' sorts before a letter as a byte and is skipped by a language's collation: 'mgt_a_z...' comes before
+    'mgt_ab...' in byte order and after it in en_US, whatever follows."""
+    first, second = login("a_z", "mg_proposer"), login("ab", "mg_proposer")
+    for who in ("ab", "a_z", "proposer"):
+        propose(db, who=who)
+    names = [row[0] for row in summary(db)]
+    assert names == sorted(names) and names.index(first) < names.index(second)
+    assert db.run("admin", "SELECT x FROM (VALUES (%s), (%s)) v(x) ORDER BY x COLLATE \"C\"", (first, second)) == [
+        (first,), (second,)]
+
+
 def test_only_pending_proposals_are_counted(db, notifier):
     db.run("admin", "INSERT INTO mg.policy_rules VALUES ('Journal/log/', 'auto_approve')")
     approved, rejected, waiting = propose(db), propose(db), propose(db)

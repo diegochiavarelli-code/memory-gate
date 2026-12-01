@@ -114,6 +114,13 @@ def _folder_mode(dir_fd: int) -> int:
     return stat.S_IMODE(os.fstat(dir_fd).st_mode) & 0o777
 
 
+def _inherited_bits(dir_fd: int) -> int:
+    """Set-group-ID and sticky bit of a folder, for a folder created in it. In a vault shared through a group the
+    set-group-ID bit is what gives new notes the vault's group: a folder created without it would hold notes of
+    the writer's own group, closed to the others or open to the wrong ones."""
+    return stat.S_IMODE(os.fstat(dir_fd).st_mode) & (stat.S_ISGID | stat.S_ISVTX)
+
+
 ATTEMPTS = 3  # re-reads when a note without base_hash changes while it is being written
 
 # Lost claims: another writer took the item, or the approver changed it, between the queue read and the claim.
@@ -236,7 +243,11 @@ def is_block(text: str, proposal_id: int, body: str) -> bool:
     """True when `text` is exactly the block of this proposal, from its opening marker to the newline after the
     closing one, and nothing else."""
     opening = f"<!-- {MARKER}{proposal_id} -->\n"
-    return text.startswith(opening) and text.count(opening) == 1 and ends_with_block(text, proposal_id, body)
+    if not text.startswith(opening):
+        return False
+    header, sep, rest = text[len(opening):].partition("\n\n")
+    return (bool(sep) and header.startswith("## Added via Memory Gate (") and header.endswith(")")
+            and "\n" not in header and rest == f"{body}\n<!-- /{MARKER}{proposal_id} -->\n")
 
 
 def ends_with_block(text: str, proposal_id: int, body: str) -> bool:
@@ -720,33 +731,42 @@ class Vault:
         """Create the missing folders; loc.dir_fd becomes the note's folder. Returns (parent fd, name) pairs of
         the folders created, deepest last, for cleanup."""
         created: list[tuple[int, str]] = []
-        for name in loc.missing:
-            mode, made = _folder_mode(loc.dir_fd), False
-            try:
-                os.mkdir(name, mode, dir_fd=loc.dir_fd)
-                made = True
-                created.append((os.dup(loc.dir_fd), name))
-            except FileExistsError:
-                # Created meanwhile by someone else: fine when it is spelled like this, checked like any folder
-                # below. Under another spelling it is a different entry of the vault (see _entry).
-                if not any(unicodedata.normalize("NFC", n) == name for n in os.listdir(loc.dir_fd)):
-                    raise Refused("other_spelling") from None
-            st = _lstat(name, loc.dir_fd)
-            if st is None or stat.S_ISLNK(st.st_mode):
-                raise Refused("symlink")
-            if not stat.S_ISDIR(st.st_mode):
-                raise Refused("not_a_folder")
-            child = _open_folder(name, loc.dir_fd, st)
-            if made:
-                # Exactly the bits of the folder it is in: mkdir alone narrows them by the umask of this process,
-                # and a folder more private than its vault is closed to the sync or to a person who reads there.
+        try:
+            for name in loc.missing:
+                mode, special, made = _folder_mode(loc.dir_fd), _inherited_bits(loc.dir_fd), False
                 try:
-                    os.fchmod(child, mode)
-                except BaseException:
-                    os.close(child)
-                    raise
-            os.close(loc.dir_fd)
-            loc.dir_fd = child
+                    os.mkdir(name, mode, dir_fd=loc.dir_fd)
+                    made = True
+                    created.append((os.dup(loc.dir_fd), name))
+                except FileExistsError:
+                    # Created meanwhile by someone else: fine when it is spelled like this, checked like any folder
+                    # below. Under another spelling it is a different entry of the vault (see _entry).
+                    if not any(unicodedata.normalize("NFC", n) == name for n in os.listdir(loc.dir_fd)):
+                        raise Refused("other_spelling") from None
+                st = _lstat(name, loc.dir_fd)
+                if st is None or stat.S_ISLNK(st.st_mode):
+                    raise Refused("symlink")
+                if not stat.S_ISDIR(st.st_mode):
+                    raise Refused("not_a_folder")
+                child = _open_folder(name, loc.dir_fd, st)
+                if made:
+                    # Exactly the bits of the folder it is in: mkdir alone narrows them by the umask of this
+                    # process, and a folder more private than its vault is closed to the sync or to a person who
+                    # reads there. A chmod with the permission bits alone would also clear the set-group-ID bit
+                    # that mkdir inherits on Linux.
+                    try:
+                        _chmod_folder(child, mode, special)
+                    except BaseException:
+                        os.close(child)
+                        raise
+                os.close(loc.dir_fd)
+                loc.dir_fd = child
+        except BaseException:
+            # What was created on the way is taken back: an empty folder left behind would be a change to the
+            # vault that no proposal asked for.
+            _remove_folders(created)
+            _close_folders(created)
+            raise
         loc.missing = []
         return created
 
@@ -821,6 +841,18 @@ class Vault:
                 self.git.unstage(loc.rel)
             except (GitError, OSError, subprocess.SubprocessError):
                 log.error("could not unstage a note after a failed commit")
+
+
+def _chmod_folder(fd: int, mode: int, special: int) -> None:
+    """Permission bits plus the inherited special bits. Some systems refuse the set-group-ID bit to a process
+    that is not in the folder's group: then the permission bits alone, which is what mkdir would have left."""
+    if special:
+        try:
+            os.fchmod(fd, mode | special)
+            return
+        except PermissionError:
+            pass
+    os.fchmod(fd, mode)
 
 
 def _remove_folders(created: list[tuple[int, str]]) -> None:

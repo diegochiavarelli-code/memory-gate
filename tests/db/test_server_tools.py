@@ -282,6 +282,11 @@ def test_a_consumer_given_a_tool_role_while_the_server_runs_is_refused_at_its_ne
     ("ALTER ROLE {} CREATEROLE", "ALTER ROLE {} NOCREATEROLE", "createrole"),
     ("GRANT pg_read_all_data TO {}", "REVOKE pg_read_all_data FROM {}", "member of pg_read_all_data"),
     ("GRANT pg_write_all_data TO {}", "REVOKE pg_write_all_data FROM {}", "member of pg_write_all_data"),
+    ("ALTER ROLE {} REPLICATION", "ALTER ROLE {} NOREPLICATION", "replication"),
+    # A membership that is not inherited still lets the role say SET ROLE.
+    ("GRANT mg_sync TO {} WITH INHERIT FALSE", "REVOKE mg_sync FROM {}", "member of mg_sync"),
+    ("GRANT pg_read_all_data TO {} WITH INHERIT FALSE", "REVOKE pg_read_all_data FROM {}",
+     "member of pg_read_all_data"),
 ])
 def test_a_consumer_role_with_more_than_a_consumer_needs_is_refused(gate, change, undo, why, caplog):
     if not gate.db.one("admin", "SELECT rolsuper FROM pg_roles WHERE rolname = session_user"):
@@ -294,6 +299,27 @@ def test_a_consumer_role_with_more_than_a_consumer_needs_is_refused(gate, change
         assert why in caplog.text
     finally:
         gate.db.run("admin", psycopg2.sql.SQL(undo).format(role))
+    assert gate.call("bob", "recent")["notes"] is not None
+
+
+def test_a_consumer_that_is_a_member_of_the_owner_of_the_schema_is_refused(gate, caplog):
+    """The owner is found through the schema, not by name, and a member of it counts as the owner."""
+    db = gate.db
+    holder = f"mgt_holder_{secrets.token_hex(4)}"
+    previous = db.one("admin", "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'mg'")
+    bob = psycopg2.sql.Identifier(db.role("gate_bob"))
+    db.run("admin", psycopg2.sql.SQL("CREATE ROLE {} NOLOGIN").format(psycopg2.sql.Identifier(holder)))
+    try:
+        db.run("admin", psycopg2.sql.SQL("ALTER SCHEMA mg OWNER TO {}").format(psycopg2.sql.Identifier(holder)))
+        assert gate.call("bob", "recent")["notes"] is not None  # owning the schema is what counts, not existing
+        db.run("admin", psycopg2.sql.SQL("GRANT {} TO {} WITH INHERIT FALSE").format(
+            psycopg2.sql.Identifier(holder), bob))
+        with caplog.at_level(logging.ERROR, logger="memory_gate"):
+            assert gate.error("bob", "recent") == MISCONFIGURED
+        assert "owner of schema mg" in caplog.text
+    finally:
+        db.run("admin", psycopg2.sql.SQL("ALTER SCHEMA mg OWNER TO {}").format(psycopg2.sql.Identifier(previous)))
+        db.run("admin", psycopg2.sql.SQL("DROP ROLE {}").format(psycopg2.sql.Identifier(holder)))
     assert gate.call("bob", "recent")["notes"] is not None
 
 

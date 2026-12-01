@@ -60,7 +60,9 @@ diagram is in [`docs/architecture.md`](../docs/architecture.md#outcomes-and-thei
 New scope: `SELECT mg.scope_add('finance', 'Money notes');` then `GRANT mg_scope_finance TO alice;`.
 
 Path policy: rows in `mg.policy_rules` (`needs_approval`, `auto_approve`, `forbidden`); the longest matching
-prefix wins, ignoring case and Unicode normalisation form. No match means `needs_approval`.
+prefix wins, ignoring case and Unicode normalisation form. No match means `needs_approval`. A folder or a note
+has one rule: a second one that differs only in letter case or normalisation form is refused (the unique key
+`policy_rules_folded_key`), and rules stored that way stop `002_proposals.sql` until the owner removes one.
 
 A prefix names a folder or one note, never a raw string: it ends with `/` (`Journal/log/`: the folder and
 everything below it) or with `.md` in any letter case (`MEMORY_POLICY.md`), and has the shape of the start of a

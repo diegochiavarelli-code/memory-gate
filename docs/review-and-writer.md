@@ -167,7 +167,8 @@ Writes are append-only. The approved text goes at the end of the target note, af
 
 - A missing note is created with just the block, and its folders inside the vault. A new folder takes the
   permissions of the folder it is created in, a new note the same without the execute bits: what the writer creates
-  is as private as the place it is created in.
+  is as private as the place it is created in. A new folder also keeps the set-group-ID and sticky bits of the
+  folder it is in, so that a vault shared through a group stays shared.
 - Existing text is never changed or removed.
 - The consumer's name in the header line is one neutralised line.
 - A text containing `memory-gate:proposal=`, or the heading `Added via Memory Gate (`, is refused, by the server

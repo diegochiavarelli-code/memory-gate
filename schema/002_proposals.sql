@@ -118,10 +118,48 @@ END
 $$;
 ALTER TABLE mg.policy_rules VALIDATE CONSTRAINT policy_rules_path_prefix_shape;
 
+-- One rule per folder or note, whatever its spelling. 'Inbox/' and 'inbox/', or one name in two Unicode forms, are
+-- the same folder to mg.category: two such rules gave it two answers, and which one won followed the collation of
+-- the database. The key below is the text mg.category compares. Rules already in the table are checked, never
+-- merged: which category was meant is the owner's to say. The message follows the rules of the one above.
+DO $$
+DECLARE
+  v_count bigint;
+  v_shown text;
+BEGIN
+  SELECT count(*),
+         string_agg(quote_literal(regexp_replace(left(b.path_prefix, 60), '[^ -~]', '?', 'g')) || ' ('
+                    || b.category || ')', ', ' ORDER BY b.path_prefix) FILTER (WHERE b.n <= 10)
+    INTO v_count, v_shown
+    FROM (SELECT r.path_prefix, r.category, row_number() OVER (ORDER BY r.path_prefix) AS n
+            FROM mg.policy_rules r
+           WHERE EXISTS (SELECT 1
+                           FROM mg.policy_rules o
+                          WHERE o.path_prefix <> r.path_prefix
+                            AND lower(normalize(o.path_prefix, NFC)) = lower(normalize(r.path_prefix, NFC)))) b;
+  IF v_count > 0 THEN
+    RAISE EXCEPTION 'mg.policy_rules: % rule(s) name a folder or a note that another rule names in another spelling: %',
+      v_count, v_shown || CASE WHEN v_count > 10 THEN ', ...' ELSE '' END
+      USING ERRCODE = 'unique_violation',
+            TABLE = 'policy_rules',
+            CONSTRAINT = 'policy_rules_folded_key',
+            DETAIL = 'Two rules that differ only in letter case or in Unicode form cover the same paths. Above, '
+                     '''?'' stands for a character outside printable ASCII.',
+            HINT = 'Nothing was changed, and no rule is chosen for you. Keep one rule of each pair and remove the '
+                   'other, with DELETE on mg.policy_rules or with memory-gate-admin policy unset; then apply the '
+                   'schema again.';
+  END IF;
+END
+$$;
+CREATE UNIQUE INDEX IF NOT EXISTS policy_rules_folded_key ON mg.policy_rules (lower(normalize(path_prefix, NFC)));
+
 -- Category of a target path: the longest rule that covers it. A rule that ends with '/' covers every path below
--- that folder; any other rule (one note, 'Name.md') covers that path only. Comparison is on lower-cased NFC text
--- on both sides, so 'finance/x.md' or a decomposed accent cannot dodge a rule written as 'Finance/'. lower() follows the database's locale: with the C
--- locale it folds ASCII letters only, and no locale folds everything a file system may fold (U+017F, the long s,
+-- that folder; any other rule (one note, 'Name.md') covers that path only. Both sides are brought to NFC first
+-- and lower-cased after, so 'finance/x.md' or a decomposed accent cannot dodge a rule written as 'Finance/'. The
+-- order matters: where lower() folds ASCII letters only, lower-casing first turned a decomposed capital (E plus a
+-- combining accent) into the small letter, and a precomposed one stayed a capital, so the two forms of one name
+-- stopped matching. The longest rule is the longest in that same folded form. lower() follows the database's
+-- locale: with the C locale it folds ASCII letters only, and no locale folds everything a file system may fold (U+017F, the long s,
 -- opens a folder spelled with "s" on APFS). So this is not the wall against such spellings: the writer is, which
 -- refuses a path that exists in the vault only under another spelling (other_spelling). Owner only; called by
 -- triggers and mg.propose.
@@ -134,9 +172,9 @@ AS $$
     (SELECT r.category
        FROM mg.policy_rules r
       WHERE CASE WHEN right(r.path_prefix, 1) = '/'
-                 THEN starts_with(normalize(lower(p_target_path), NFC), normalize(lower(r.path_prefix), NFC))
-                 ELSE normalize(lower(p_target_path), NFC) = normalize(lower(r.path_prefix), NFC) END
-      ORDER BY char_length(r.path_prefix) DESC, r.path_prefix
+                 THEN starts_with(lower(normalize(p_target_path, NFC)), lower(normalize(r.path_prefix, NFC)))
+                 ELSE lower(normalize(p_target_path, NFC)) = lower(normalize(r.path_prefix, NFC)) END
+      ORDER BY char_length(lower(normalize(r.path_prefix, NFC))) DESC, r.path_prefix
       LIMIT 1),
     'needs_approval')
 $$;
