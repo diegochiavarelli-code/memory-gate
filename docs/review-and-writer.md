@@ -274,9 +274,10 @@ run the sync. See [operations.md](operations.md#an-approved-text-should-not-have
 
 ## Known limitations
 
-W1 to W10 and D8 in the [threat model](threat-model.md#known-limitations): proposals without `base_hash` are
+W1 to W11 and D8 in the [threat model](threat-model.md#known-limitations): proposals without `base_hash` are
 appended without a check, writes are append-only, a small race with editors remains, one writer per vault and
 machine, uncommitted notes wait for a person, a crash can leave a hidden temporary file, the vault root itself is
 trusted, the review tool is a terminal tool and nothing sends a notification (`memory-gate-pending` only makes the
 queue observable), the look-alike table covers the marker's own characters, the review tool escapes by rule and by
-list, and a slow writer can lose its claim.
+list, the git configuration of the vault is trusted (clean filters run as the writer's user), and a slow writer
+can lose its claim.

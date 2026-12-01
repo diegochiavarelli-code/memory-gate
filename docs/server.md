@@ -365,8 +365,9 @@ collects it. `consumer=` is always the consumer the process was started for.
 
 ## Known limitations
 
-S1 to S8 in the [threat model](threat-model.md#known-limitations): no TLS (put a reverse proxy in front), no
+S1 to S9 in the [threat model](threat-model.md#known-limitations): no TLS (put a reverse proxy in front), no
 throttling of failed logins and no request size limit of its own, connection slots shared by all consumers, the SDK's
 Host-header check is off, the credential filter is a safety net, `replayed` is information only, optional
-arguments are declared as plain strings. Search is a sequential scan of the readable notes (D4). In stdio mode
+arguments are declared as plain strings, and the check that every consumer has its own role compares the DSNs
+as text. Search is a sequential scan of the readable notes (D4). In stdio mode
 the client holds a database credential: see [What changes in the trust model](#what-changes-in-the-trust-model).

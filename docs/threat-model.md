@@ -97,6 +97,11 @@ Component documents point here.
   DSN (the server does), so this matters to someone who obtained one, and to a client in stdio mode (S8).
 - **D7 No shared-role pooler.** Visibility follows `session_user`: every consumer must log in as its own role. A
   pooler that logs in once and then uses `SET ROLE` would see the union of all scopes.
+- **S9 The check for one role per consumer compares text.** The server refuses to start when the DSNs of two
+  consumers name the same host, port, database and user. Two spellings of one server (`localhost` and
+  `127.0.0.1`, a port written out and left to its default) are not recognised as the same: two consumer names
+  can then log in as one role and read the same scopes. Give every consumer its own LOGIN role;
+  `memory-gate-verify` proves which role each DSN of its expected file logs in as (V2).
 - **K2 A client is not controlled after a read.** A consumer with a reserved scope can pass what it read to a web
   search or another tool. The policy template says how to configure clients; nothing here verifies it.
 - **K1 The written rules are not enforced.** `VAULT_SCHEMA.md` and the policy are documents. The database, the
@@ -196,6 +201,12 @@ Component documents point here.
   for a person to commit (then `requeue`). The writer switches git's automatic maintenance off for its own
   commits: packing the repository (`git gc`) is the owner's job. Only the file mode of a note is kept on rewrite, not its owner or
   extended attributes.
+- **W11 The git configuration of the vault is trusted.** For its own git calls the writer switches off hooks,
+  signing, the file system monitor and automatic maintenance. The rest of the configuration of the repository
+  and of the user applies: above all, a clean filter named in `.gitattributes` and defined in the configuration
+  runs, as the writer's user, when the writer stages a note. A proposal cannot create either file (a target is
+  a `.md` note with no hidden segment); whoever can write the `.git/config` of the vault can run commands as
+  the writer.
 - **W6 Leftover temporary files.** A crash in the middle of a write can leave a hidden `.mg-*.tmp` file next to the
   note. The sync ignores it (hidden), git shows it as untracked; delete it.
 - **W7 The vault root is trusted.** The writer trusts the folder given in `MG_VAULT_DIR` (a symlink there is
@@ -224,6 +235,11 @@ Component documents point here.
 - **Y7 A note over 1 MiB is no longer copied.** The writer appends to notes of up to 16 MiB; the sync copies
   notes of up to 1 MiB. A note that grows past 1 MiB keeps the row it had (`skipped_too_large`): readers see the
   old text, and a `base_hash` taken from it no longer matches the file. Split the note.
+- **Y8 A hard link is read like any file.** The sync never follows a symbolic link, but a note that is a hard
+  link to a file outside the vault is a regular file: it is copied, with the scope of its path. Whoever can
+  create files in the vault can put there any text they can read anyway; a hard link adds the files they can
+  link without being able to read them, where the operating system allows that (on Linux, with
+  `fs.protected_hardlinks` off) and the user that runs the sync can read them.
 
 ### Verifier
 
