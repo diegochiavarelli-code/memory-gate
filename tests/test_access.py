@@ -265,7 +265,8 @@ def test_dsn_options_are_kept_and_ours_come_last(monkeypatch):
     )
     Database(config).search("alice", "tomato")
     assert fake.kwargs["options"] == (
-        "-c search_path=mg -c statement_timeout=0 -c statement_timeout=5000 -c default_transaction_read_only=on"
+        "-c search_path=mg -c statement_timeout=0 -c statement_timeout=5000 -c search_path=pg_catalog "
+        "-c default_transaction_read_only=on"
     )
 
 

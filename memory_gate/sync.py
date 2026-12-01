@@ -35,9 +35,12 @@ folder was replaced by something that is not a link, the run writes what it read
 finds no notes at all while the database holds some is treated the same way (an unmounted or wrong folder must not
 empty the database), unless --allow-empty is given.
 
-Scope of the rows that stay: a row this run neither wrote nor deleted (a kept row, or any row after a run that
-deleted nothing) keeps its text but gets the scope the rules give its path now. The scope depends on the path only,
-so a new rule takes effect on every row in the same run, whether or not its file could be copied (rescoped=N).
+Rows this run could not rewrite, under rules that changed: a row that this run neither wrote nor deleted (a kept
+row, or any row after a run that deleted nothing) holds the text of an earlier run. When the rules now give its
+path another scope than the one it is stored with, the row is withdrawn: deleted, and counted (withdrawn=N). It
+comes back, with the text its file has then and the scope of the rules, at the first run that reads the file. No
+row ever changes scope without its file having been read in the same run. This also happens after an incomplete
+walk and when the folder was found empty: the rule about what may be read comes before the one about what is kept.
 
 Log: counts only, and the default scope in use. Paths appear at DEBUG level only, with control and invisible
 characters made visible; note text, DSNs and database error messages never appear.
@@ -66,6 +69,8 @@ import psycopg2
 import psycopg2.errorcodes
 import psycopg2.extensions
 
+from .roles import RoleRefused
+from .roles import vet_role as roles_vet_role
 from .terminal import neutralise
 from .validation import MAX_TARGET_PATH, ProposalRejected, check_target_path
 
@@ -98,7 +103,15 @@ class SyncConfigError(RuntimeError):
 
 
 def _fold(text: str) -> str:
-    """Comparison form of a path or prefix: NFC, then case-folded (lower) like mg.category in the schema."""
+    """Comparison form of a path or prefix: NFC, then Python's str.lower().
+
+    This is not the folding the database applies to policy rules (mg.category in the schema), although both are
+    written "NFC, then lower". str.lower() follows Unicode: it lowers every cased letter. The database's lower()
+    follows the database's locale: under the `C` locale it lowers the ASCII letters and nothing else. So the two
+    agree on ASCII and can disagree on any other letter: a prefix "École/" in the scopes file matches the note
+    "école/x.md" here, while a policy rule with the same prefix, in a `C` database, does not match that path. A
+    vault whose folder names differ only in the case of a non-ASCII letter can therefore get one answer from the
+    scope map and another from the policy rules."""
     return unicodedata.normalize("NFC", text).lower()
 
 
@@ -576,7 +589,7 @@ class Result:
     updated: int = 0
     unchanged: int = 0
     deleted: int = 0
-    rescoped: int = 0  # rows this run could not rewrite, moved to the scope the rules give their path now
+    withdrawn: int = 0  # rows this run could not rewrite, deleted because the rules give their path another scope
     skipped: Counter = field(default_factory=Counter)
     walk_errors: int = 0
     deletions_skipped: str | None = None  # why nothing was deleted, when that happened
@@ -592,7 +605,7 @@ class Result:
         head = "dry run, nothing written:" if self.dry_run else "sync finished:"
         line = (
             f"{head} inserted={self.inserted} updated={self.updated} unchanged={self.unchanged} "
-            f"deleted={self.deleted} rescoped={self.rescoped} {skipped} walk_errors={self.walk_errors}"
+            f"deleted={self.deleted} withdrawn={self.withdrawn} {skipped} walk_errors={self.walk_errors}"
         )
         if self.deletions_skipped:
             line += f" deletions=skipped({self.deletions_skipped})"
@@ -605,28 +618,16 @@ def _db_error(exc: psycopg2.Error, what: str) -> None:
 
 
 def vet_role(cur: Any) -> None:
-    """Refuse a superuser (it is a member of every role: the sync would run with every privilege, the owner's
-    and the readers' included) and a role that is not a member of mg_sync."""
-    cur.execute("SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = session_user")
-    row = cur.fetchone()
-    if row is None or row[0]:
-        raise SyncConfigError("MG_SYNC_DSN logs in as a superuser: use a LOGIN role that is a member of mg_sync only")
-    cur.execute(
-        "SELECT pg_catalog.pg_has_role(session_user, 'mg_sync', 'USAGE') "
-        "FROM pg_catalog.pg_roles WHERE rolname = 'mg_sync'"
-    )
-    row = cur.fetchone()
-    if row is None or not row[0]:
-        raise SyncConfigError("MG_SYNC_DSN logs in as a role that is not a member of mg_sync")
-    cur.execute(
-        r"SELECT count(*) FROM pg_catalog.pg_roles g "
-        r"WHERE g.rolname LIKE 'mg\_%' AND g.rolname <> 'mg_sync' "
-        r"AND pg_catalog.pg_has_role(session_user, g.oid, 'USAGE')"
-    )
-    extra = cur.fetchone()[0]
-    if extra:
-        log.warning("the sync role is also a member of %d other Memory Gate role(s): it should hold mg_sync only",
-                    extra)
+    """The rule of every tool (roles.vet_role), for mg_sync: refuse a role that cannot use the group, and a role
+    that is, or is a member of, anything more than it (an attribute such as SUPERUSER or CREATEDB, another mg_*
+    role, a predefined pg_* role, the owner of schema mg, a role that holds in schema mg a privilege the group
+    does not, or that owns something there). A superuser is a member of every role: the sync would
+    run with every privilege, the owner's and the readers' included. A sync role that is also a reader with scopes
+    would read the text it is only meant to copy."""
+    try:
+        roles_vet_role(cur, "mg_sync", "MG_SYNC_DSN")
+    except RoleRefused as exc:
+        raise SyncConfigError(str(exc)) from None
 
 
 def check_scopes(cur: Any, scopes: ScopeMap) -> None:
@@ -723,20 +724,30 @@ def run_sync(
                     del present[path]
 
             # Every row that stays without having been written by this run (its file was skipped for its content
-            # or could not be read, or nothing was deleted) still carries the scope of an earlier run. The scope
-            # depends on the path only, so the current rules are applied to it here: without this, a note that a
-            # new rule moves to a reserved scope would stay readable under the old one for as long as its file
-            # cannot be copied. Only the scope changes; an error here fails the whole run (nothing is written).
-            moves: dict[str, list[str]] = {}
-            for path, scope in present.items():
-                if path not in written and scopes.scope_for(path) != scope:
-                    moves.setdefault(scopes.scope_for(path), []).append(path)
-            for scope, paths in sorted(moves.items()):
-                cur.execute("UPDATE mg.notes SET scope = %s WHERE path = ANY(%s) AND scope <> %s",
-                            (scope, sorted(paths), scope))
-                result.rescoped += cur.rowcount
-                for path in sorted(paths):
-                    log.debug("rescoped: %s", _shown(path))
+            # or could not be read, or nothing was deleted) holds the text of an earlier run under the scope of
+            # an earlier run. While the rules still give its path that scope, it stays as it is. When they give
+            # it another one, there is no right scope for the old text:
+            #   - left where it is, a note that a new rule reserves stays readable under the old scope for as
+            #     long as its file cannot be copied;
+            #   - moved to the new scope, which is what this code did before, a note whose rule was widened
+            #     becomes readable there with the old text: the owner takes the figures out of a note, makes its
+            #     folder public, the new file is too large for this run, and the figures are public.
+            # So the row is withdrawn: deleted here, and inserted again, with the text its file has then and the
+            # scope the rules give it, by the first run that reads the file (mg.upsert_note sets the scope of
+            # every note it writes). No row changes scope without its file having been read in the same run.
+            # This is done whatever was decided about deletions above, after an incomplete walk and for a folder
+            # found empty too: those rules protect the copy from a folder that is not there, this one protects
+            # the text from a reader it is not for. An error here fails the whole run (nothing is written).
+            withdrawn = sorted(path for path, scope in present.items()
+                               if path not in written and scopes.scope_for(path) != scope)
+            if withdrawn:
+                cur.execute("DELETE FROM mg.notes WHERE path = ANY(%s)", (withdrawn,))
+                result.withdrawn = cur.rowcount
+                log.warning("%d note(s) %s from the database: the rules give their path another scope and their "
+                            "file was not read in this run; they come back when it is", result.withdrawn,
+                            "would be withdrawn" if dry_run else "withdrawn")
+                for path in withdrawn:
+                    log.debug("withdrawn: %s", _shown(path))
         if dry_run:
             conn.rollback()
         else:

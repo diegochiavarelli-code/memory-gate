@@ -18,6 +18,16 @@ a few more, see _BLANK). Newline and tab are kept unless single_line=True. Nothi
 wrap() cuts a line into rows that fit a terminal, so that the caller can mark every row it prints: left to the
 terminal, a long line wraps into rows without the caller's prefix, and text padded with spaces could draw rows
 that look like the caller's own.
+
+columns(), cut() and pad() measure, shorten and fill a line in terminal columns, for a caller that prints a table:
+a character is not a column (a fullwidth letter or an emoji takes two), and a row that is one column too wide is
+wrapped by the terminal like one that is fifty too wide.
+
+ascii_escaped() writes every character outside ASCII as an escape, for a value whose stored order must be read
+without trusting the terminal's (right-to-left letters).
+
+set_ascii_only() makes neutralise() do the same for everything, for a tool whose output stream is not UTF-8: a
+stream that cannot write a character replaces it with an escape of its own, after the rows were measured.
 """
 
 from __future__ import annotations
@@ -51,11 +61,42 @@ def is_hidden(ch: str) -> bool:
             or _is_variation_selector(ord(ch)))
 
 
+# Whether neutralise() also escapes every character outside ASCII. One switch for the process, off unless a tool
+# turns it on (the review tool does, for an output stream that is not UTF-8, and turns it off again).
+_ascii_only = False
+
+
+def set_ascii_only(on: bool) -> bool:
+    """Make neutralise() write every character outside ASCII as `\\uHHHH` or `\\UHHHHHHHH` (on), or leave the
+    visible ones alone again (off). Returns what the switch was before.
+
+    For a tool that prints to a stream whose encoding is not UTF-8. Such a stream cannot write every character,
+    and what it does with one it cannot write happens after this module has measured the row: with
+    errors="backslashreplace" a letter counted as one column leaves as an escape of six, the row passes the right
+    margin, the terminal wraps it, and what a consumer wrote starts a terminal row. With the switch on the escapes
+    are made here, before anything is measured, and only ASCII reaches the stream: a character is then a column,
+    whatever the encoding. The switch is in neutralise() and not at the places that print, because everything
+    this project shows of a proposal goes through neutralise(), and a place that prints can be forgotten.
+
+    is_hidden() and hidden_count() do not change: they say what a text holds, not how it is shown."""
+    global _ascii_only
+    before, _ascii_only = _ascii_only, bool(on)
+    return before
+
+
+def _escape_visible(ch: str) -> str:
+    return f"\\u{ord(ch):04x}" if ord(ch) <= 0xFFFF else f"\\U{ord(ch):08x}"
+
+
 def neutralise(text: str | None, *, single_line: bool = False) -> str:
-    """`text` with every control, format, invisible or unassigned character replaced by a visible escape."""
+    """`text` with every control, format, invisible or unassigned character replaced by a visible escape. Under
+    set_ascii_only(True), every other character outside ASCII too (as ascii_escaped() writes them)."""
     if text is None:
         return ""
     keep = "" if single_line else "\n\t"
+    if _ascii_only:
+        return "".join(ch if ch in keep else _escape(ch) if is_hidden(ch) else ch if ch.isascii()
+                       else _escape_visible(ch) for ch in text)
     return "".join(ch if ch in keep or not is_hidden(ch) else _escape(ch) for ch in text)
 
 
@@ -71,22 +112,71 @@ def _columns(ch: str) -> int:
     A tab counts as a full tab stop. Wide and fullwidth characters count 2, and so do the ones whose width depends
     on the terminal: the East Asian "ambiguous" class (Greek, Cyrillic, box drawing: 2 columns in a CJK locale), and
     the symbol blocks that terminals draw as emoji whatever Unicode says of their width (regional indicators, that
-    is flags, count as narrow there)."""
+    is flags, count as narrow there), and every symbol and non-decimal number outside ASCII (categories So and No):
+    this program knows the widths of the Unicode version its Python was built with, a terminal those of a newer
+    one, and symbols are what a new version makes wide (the hexagrams U+4DC0 to U+4DFF and the counting rods were
+    narrow until Unicode 16). A combining mark (categories Mn and Me) counts 1: most terminals draw it over
+    the letter before it and give it no column, some give it a cell of its own, and counted as nothing a run of
+    three hundred marks was a row "one column" wide."""
     if ch == "\t":
         return 8
     if unicodedata.category(ch) in ("Mn", "Me"):
-        return 0
+        return 1
     code = ord(ch)
     if unicodedata.east_asian_width(ch) in ("W", "F", "A") or code >= 0x1F000 or 0x2190 <= code <= 0x2BFF:
+        return 2
+    if code > 0x7F and unicodedata.category(ch) in ("So", "No"):
         return 2
     return 1
 
 
+def columns(text: str) -> int:
+    """How many terminal columns `text` (one line, already neutralised) takes, erring on the wide side like
+    _columns()."""
+    return sum(_columns(ch) for ch in text)
+
+
+CUT_MARK = "..."
+
+
+def cut(text: str, width: int) -> str:
+    """`text` (one line, already neutralised) as it is when it fits in `width` terminal columns; otherwise its
+    start followed by '...', the whole within `width` columns. The mark is what says that something was left
+    out: a row that simply stopped at the margin would read as complete."""
+    if columns(text) <= width:
+        return text
+    room = width - len(CUT_MARK)
+    if room <= 0:
+        return CUT_MARK[:max(width, 0)]
+    kept: list[str] = []
+    used = 0
+    for ch in text:
+        used += _columns(ch)
+        if used > room:
+            break
+        kept.append(ch)
+    return "".join(kept) + CUT_MARK
+
+
+def pad(text: str, width: int) -> str:
+    """`text` followed by the spaces that bring it to `width` terminal columns (none when it is wider)."""
+    return text + " " * (width - columns(text))
+
+
+def ascii_escaped(text: str | None) -> str:
+    """`text` on one line with nothing but ASCII in it: what neutralise() escapes, escaped as there, and every
+    other character outside ASCII as `\\uHHHH` or `\\UHHHHHHHH`. A terminal that reorders right-to-left letters
+    has no letter left to reorder: the result is read in the order the text is stored."""
+    return "".join(ch if ch.isascii() else _escape_visible(ch) for ch in neutralise(text, single_line=True))
+
+
 def rtl_count(text: str | None) -> int:
-    """How many right-to-left letters (Hebrew, Arabic and the like) `text` holds. A terminal that applies the
-    bidirectional algorithm shows digits and punctuation next to them in another order than they are stored,
-    without any control character being involved."""
-    return sum(1 for ch in (text or "") if unicodedata.bidirectional(ch) in ("R", "AL"))
+    """How many characters of `text` a terminal that applies the bidirectional algorithm lays out from right to
+    left: the right-to-left letters (Hebrew, Arabic and the like: classes R and AL) and the Arabic-Indic digits
+    and their punctuation (class AN, "Arabic number"). Next to them, digits and punctuation are shown in another
+    order than they are stored, without any control character being involved. The digits count without a single
+    letter around: 'Finance/<12> <34>.md' written with them is drawn with the two numbers in the other order."""
+    return sum(1 for ch in (text or "") if unicodedata.bidirectional(ch) in ("R", "AL", "AN"))
 
 
 def wrap(line: str, width: int) -> list[str]:
@@ -117,10 +207,9 @@ def wrap(line: str, width: int) -> list[str]:
 
 
 def first_line(text: str | None, width: int = 60) -> str:
-    """The first non-empty line of `text`, neutralised and cut to `width` characters (with '...' when cut)."""
+    """The first non-empty line of `text`, neutralised and cut to `width` terminal columns (with '...' when cut)."""
     # Split on "\n" only: str.splitlines() would also split on characters that neutralise() makes visible.
     for line in (text or "").split("\n"):
         if line.strip():
-            shown = neutralise(line.strip(), single_line=True)
-            return shown if len(shown) <= width else shown[: width - 3] + "..."
+            return cut(neutralise(line.strip(), single_line=True), width)
     return ""

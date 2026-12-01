@@ -28,12 +28,18 @@ def run_review(db, capsys, *argv, who="approver"):
     return code, out, err
 
 
-def test_list_and_show(db, capsys):
+def test_list_and_show(db, capsys, monkeypatch):
     pid = propose(db, body="First line here\nsecond line", source="chat 42")
     code, out, _ = run_review(db, capsys, "list")
     assert code == 0
-    assert "First line here" in out and "Projects/roadmap.md" in out and db.role("proposer") in out
+    # Output that is not a terminal is printed for 80 columns: every column is there, the widest cells cut.
+    assert all(len(line) <= 80 for line in out.splitlines())
+    assert "First line" in out and "Projects/ro" in out and db.role("proposer")[:10] in out
     assert f"{pid} " in out and "second line" not in out
+    monkeypatch.setenv("COLUMNS", "160")  # with room, nothing is cut
+    code, out, _ = run_review(db, capsys, "list")
+    assert "First line here" in out and "Projects/roadmap.md" in out and db.role("proposer") in out
+    monkeypatch.delenv("COLUMNS")
 
     code, out, _ = run_review(db, capsys, "show", str(pid))
     assert code == 0
@@ -84,7 +90,8 @@ def test_reject(db, capsys):
     assert state(db, pid) == ("rejected", "none", 2)
 
 
-def test_unwritten_requeue_and_release(db, capsys):
+def test_unwritten_requeue_and_release(db, capsys, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "160")  # room for every cell of the table (80 columns when not a terminal)
     pid = propose(db)
     run_review(db, capsys, "approve", str(pid), "--revision", "1")
     db.one("writer", "SELECT mg.claim(%s, 2)", (pid,))
@@ -188,14 +195,18 @@ def test_role_outside_mg_approver_is_refused(db, capsys, caplog, who):
     assert db.cluster.logins[who][1] not in caplog.text + "".join(capsys.readouterr())
 
 
-def test_extra_roles_get_a_warning(db, capsys, caplog):
+def test_extra_roles_are_refused(db, capsys, caplog):
+    pid = propose(db)
     db.run("admin", f'GRANT mg_writer TO "{db.role("approver")}"')
     try:
         with caplog.at_level(logging.WARNING):
-            assert run_review(db, capsys, "list")[0] == 0
-        assert "other Memory Gate role" in caplog.text
+            assert run_review(db, capsys, "list")[0] == 2
+            assert run_review(db, capsys, "approve", str(pid), "--revision", "1")[0] == 2
+        assert "also a member of 1 other Memory Gate role(s)" in caplog.text
+        assert "member of mg_approver only" in caplog.text and state(db, pid) == ("pending", "none", 1)
     finally:
         db.run("admin", f'REVOKE mg_writer FROM "{db.role("approver")}"')
+    assert run_review(db, capsys, "list")[0] == 0
 
 
 def test_missing_or_bad_configuration(db, capsys, caplog):
@@ -216,3 +227,27 @@ def test_show_reveals_and_counts_invisible_characters(db, capsys):
     assert "contains 19 invisible or control character(s)" in out
     assert "\\U000e0061" in out and "\\u200b" in out
     assert smuggled not in out and "\u200b" not in out
+
+
+def test_a_narrow_terminal_is_refused_before_anything_is_shown(db, capsys, monkeypatch):
+    pid = propose(db, body="zebrabody", target="Zebra/target.md")
+    monkeypatch.setenv("COLUMNS", "39")
+    for argv in (["list"], ["show", str(pid)], ["unwritten"]):
+        code, out, _ = run_review(db, capsys, *argv)
+        assert code == 1 and "40 columns" in out and "zebra" not in out.lower(), argv
+    monkeypatch.setenv("COLUMNS", "40")
+    code, out, _ = run_review(db, capsys, "list")
+    assert code == 0 and all(len(line) <= 40 for line in out.splitlines())
+    assert run_review(db, capsys, "approve", str(pid), "--revision", "1", )[0] == 0  # changes need no table
+
+
+def test_show_says_when_the_database_has_no_note_at_the_target(db, capsys):
+    """The view answers target_scope NULL for a note the sync has not copied: `show` must say that it does not
+    know the scope, not stay silent as it does for a note in a scope the consumer reads."""
+    new = propose(db, target="Projects/not-copied-yet.md")
+    code, out, _ = run_review(db, capsys, "show", str(new))
+    assert code == 0 and "the database has no note at this path" in out.replace("\n" + " " * 12 + "~ ", "")
+    db.add_note("Projects/known.md", "known")
+    known = propose(db, target="Projects/known.md")
+    code, out, _ = run_review(db, capsys, "show", str(known))
+    assert code == 0 and "no note at this path" not in out.replace("\n" + " " * 12 + "~ ", "")

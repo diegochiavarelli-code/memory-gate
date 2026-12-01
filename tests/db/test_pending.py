@@ -222,11 +222,15 @@ def test_a_database_without_the_function_is_exit_1_with_the_file_to_apply(db, no
     assert code == 1 and out == "" and "apply schema/004_pending.sql" in caplog.text
 
 
-def test_a_role_with_more_memory_gate_roles_gets_a_warning(db, notifier, capsys, caplog):
+def test_a_role_with_more_memory_gate_roles_is_refused(db, notifier, capsys, caplog):
+    propose(db)
+    assert run_pending(db, capsys)[0] == 10
     db.run("admin", sql.SQL("GRANT mg_writer, mg_scope_finance TO {}").format(sql.Identifier(notifier)))
     with caplog.at_level(logging.WARNING):
-        assert run_pending(db, capsys)[:2] == (0, "no proposal waits for review\n")
+        code, out, _ = run_pending(db, capsys)
+    assert code == 2 and out == ""  # a configuration error: neither "nothing waits" nor "something waits"
     assert "also a member of 2 other Memory Gate role(s)" in caplog.text and "mg_notifier only" in caplog.text
+    assert notifier not in caplog.text
 
 
 def test_the_session_is_read_only_and_the_tool_changes_nothing(db, notifier, capsys, monkeypatch):

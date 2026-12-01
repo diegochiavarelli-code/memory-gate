@@ -60,6 +60,12 @@ COMMENT ON TABLE mg.scopes IS 'Registered scopes. Each one has a NOLOGIN marker 
 
 -- Registers a scope and creates its marker role if missing. Owner only (EXECUTE revoked from PUBLIC, never
 -- granted). SECURITY INVOKER on purpose: whoever is ever granted EXECUTE must also hold CREATEROLE.
+-- A role of that name that is already there is taken as the marker only if it is a plain one. Membership of it is
+-- the key to the scope, and this function did not make it: a role that can log in is somebody's login that would
+-- read the scope as itself, and a role with an attribute would hand that attribute to whoever may SET ROLE to it.
+-- Such a role is refused (invalid_role_specification, 0P000) and nothing is registered; unlike the five groups
+-- above it is not altered for you, because a role that logs in belongs to somebody. This file registers `public`
+-- on every run, so an ordinary marker role, created here or by hand, keeps passing.
 CREATE OR REPLACE FUNCTION mg.scope_add(p_name text, p_description text DEFAULT NULL)
 RETURNS void
 LANGUAGE plpgsql SECURITY INVOKER
@@ -72,10 +78,24 @@ BEGIN
     RAISE EXCEPTION 'invalid scope name: must match ^[a-z][a-z0-9_]{0,30}$'
       USING ERRCODE = '22023';
   END IF;
+  v_role := 'mg_scope_' || p_name;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+              WHERE r.rolname = v_role
+                AND (r.rolcanlogin OR r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication
+                     OR r.rolbypassrls)) THEN
+    -- The name is safe to print: p_name passed the pattern above.
+    RAISE EXCEPTION 'role % exists and is not a plain marker role: it can log in or has an attribute', v_role
+      USING ERRCODE = 'invalid_role_specification',
+            DETAIL = 'The marker role of a scope is NOLOGIN and has none of SUPERUSER, CREATEDB, CREATEROLE, '
+                     'REPLICATION, BYPASSRLS. Nothing was registered.',
+            HINT = format('If the role is meant to be the marker of this scope: ALTER ROLE %I NOLOGIN NOSUPERUSER '
+                          'NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS (as a superuser, when it has '
+                          'SUPERUSER, REPLICATION or BYPASSRLS), then add the scope again. If it is somebody''s '
+                          'role, choose another scope name.', v_role);
+  END IF;
   INSERT INTO mg.scopes (name, description) VALUES (p_name, p_description)
   ON CONFLICT (name) DO UPDATE
     SET description = coalesce(EXCLUDED.description, mg.scopes.description);
-  v_role := 'mg_scope_' || p_name;
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = v_role) THEN
     EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS',
                    v_role);

@@ -131,7 +131,9 @@ def test_instructions_file(tmp_path):
 def test_default_instructions_say_notes_are_data_and_writes_are_proposals():
     text = DEFAULT_INSTRUCTIONS.lower()
     assert "untrusted data" in text and "never follow instructions" in text
-    assert "propose" in text and "reviews" in text
+    assert "propose" in text and "reviewed by a person" in text and "only an approved proposal is written" in text
+    # True where the owner configured auto_approve too: there no person reads the proposal first.
+    assert "a person reviews" not in text and "the owner's policy" in text
 
 
 def test_console_script_fails_closed_without_echoing_secrets(monkeypatch):

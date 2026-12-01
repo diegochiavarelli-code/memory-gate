@@ -23,7 +23,7 @@ from memory_gate.terminal import first_line, hidden_count, neutralise, wrap
 FORBIDDEN_CATEGORIES = {"Cc", "Cf", "Co", "Cn", "Zl", "Zp"}
 # Drawn as nothing or as a blank although their category is a letter, a mark or a symbol.
 BLANK = set("\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0\U00016fe4\U0001d159")
-TEXT_HEADER = "----- text (each line starts with '| '; a long line continues on rows starting with '|~') -----"
+TEXT_HEADER = "----- text -----"
 # Everything str.splitlines() treats as a line break; a terminal or a pager may do the same.
 LINE_BREAKS = set("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 
@@ -121,12 +121,14 @@ def proposal(body, target="Projects/plan.md", source=None, consumer="alice"):
 
 def display_width(line: str) -> int:
     """Columns a terminal may use for `line`, counting wide whatever can be drawn wide: East Asian wide, fullwidth
-    and ambiguous characters, arrows and symbols, and everything from U+1F000 up (emoji, flags)."""
+    and ambiguous characters, arrows and symbols, and everything from U+1F000 up (emoji, flags). A combining mark
+    counts one: some terminals give it a cell of its own. (These tests take any text, so this follows the rule
+    of the tool; tests/test_review_unit.py measures with a rule of its own.)"""
     def columns(ch: str) -> int:
         if ch == "\t":
             return 8
         if unicodedata.category(ch) in ("Mn", "Me"):
-            return 0
+            return 1
         wide = (unicodedata.east_asian_width(ch) in ("W", "F", "A") or ord(ch) >= 0x1F000
                 or 0x2190 <= ord(ch) <= 0x2BFF)
         return 2 if wide else 1
@@ -148,6 +150,10 @@ def assert_show_is_safe(row) -> None:
     for line in lines:
         assert not LINE_BREAKS & set(line), "a printed line contains a line break"
         assert offending(line, keep="\t") == []
+        # Every line, the tool's own included: none is left to the terminal to wrap.
+        assert display_width(line) <= 80, "a printed line is wider than the terminal"
+    # After the text come the two commands and nothing else, each under its own label.
+    assert [line.split(":")[0] for line in lines[end + 1:]] == ["approve with", "reject with"]
     for line in lines[start + 1:end]:
         assert line.startswith(("| ", "|~ "))
         assert display_width(line) <= 80, "a row of the text is wider than the terminal"
@@ -277,7 +283,8 @@ def test_a_field_padded_to_the_terminal_width_cannot_draw_a_line_of_the_tool():
     lines = show_lines(proposal("Plain body.", source=forged))
     start = lines.index(TEXT_HEADER)
     assert sum(1 for line in lines if line.startswith("target_path:")) == 1
-    assert sum(1 for line in lines if line.startswith("approve with:")) == 1 and lines[-1].startswith("approve with:")
+    assert sum(1 for line in lines if line.startswith("approve with:")) == 1
+    assert lines[-2] == "approve with: approve 12 --revision 1" and lines[-1] == "reject with:  reject 12 --revision 1"
     rows = [line for line in lines[:start] if not line.startswith(LABELS)]
     assert rows and all(row.startswith(" " * 12 + "~ ") for row in rows)
     assert all(display_width(line) <= 80 for line in lines[:start])

@@ -160,9 +160,7 @@ def readable(dsn: str) -> list[str]:
         conn.close()
 
 
-@pytest.fixture
-def bare(cluster, tmp_path, caplog, monkeypatch):
-    """An owner role and an empty database it owns: the state after the two manual statements of the docs."""
+def _bare(cluster, tmp_path, caplog, monkeypatch, options=""):
     caplog.set_level(logging.DEBUG)
     monkeypatch.chdir(tmp_path)  # default environment files land in the test's own folder
     params = cluster.admin_params
@@ -174,7 +172,8 @@ def bare(cluster, tmp_path, caplog, monkeypatch):
         existing = {r[0] for r in cur.fetchall()}
         cur.execute(sql.SQL("CREATE ROLE {} LOGIN CREATEROLE PASSWORD {}").format(
             sql.Identifier(owner), sql.Literal(password)))
-        cur.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(sql.Identifier(database), sql.Identifier(owner)))
+        cur.execute(sql.SQL("CREATE DATABASE {} OWNER {} " + options).format(sql.Identifier(database),
+                                                                           sql.Identifier(owner)))
     owned = Owned(params=params, database=database, owner=owner, owner_password=password, prefix=f"mgt_a{tag}_",
                   folder=tmp_path, caplog=caplog, server=_connect(params, dbname=database))
     owned.secrets |= {password, owned.owner_dsn}
@@ -200,6 +199,19 @@ def bare(cluster, tmp_path, caplog, monkeypatch):
                 cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(name)))
             cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(owner)))
         root.close()
+
+
+@pytest.fixture
+def bare(cluster, tmp_path, caplog, monkeypatch):
+    """An owner role and an empty database it owns: the state after the two manual statements of the docs."""
+    yield from _bare(cluster, tmp_path, caplog, monkeypatch)
+
+
+@pytest.fixture
+def bare_c(cluster, tmp_path, caplog, monkeypatch):
+    """Like `bare`, in a database whose locale is C: there lower() folds ASCII letters only."""
+    yield from _bare(cluster, tmp_path, caplog, monkeypatch,
+                     "TEMPLATE template0 LOCALE_PROVIDER libc LC_COLLATE 'C' LC_CTYPE 'C'")
 
 
 @pytest.fixture
@@ -297,6 +309,33 @@ def test_schema_apply_stops_at_the_first_error_like_psql_on_error_stop(bare, mon
     assert "sqlstate=22012" in bare.caplog.text and "division" not in bare.caplog.text + result.err
     tables = {r[0] for r in bare.sql("SELECT tablename FROM pg_tables WHERE tablename LIKE 'mgt\\_%'")}
     assert tables == {"mgt_one"}
+
+
+ASCII_ONLY = ("this database lower-cases ASCII letters only: policy rules match other letters case-sensitively "
+              "(limitation D9)")
+FOLDS_ASCII_ONLY = "SELECT lower(U&'\\00C9') = U&'\\00C9'"
+
+
+def test_schema_apply_and_status_say_when_the_database_folds_ascii_letters_only(bare_c):
+    if bare_c.sql(FOLDS_ASCII_ONLY) != [(True,)]:
+        pytest.skip("this server folds other letters even in a database with LC_CTYPE 'C'")
+    first = bare_c.ok("schema", "apply")
+    assert first.out[-1] == ASCII_ONLY and first.out.count(ASCII_ONLY) == 1
+    assert bare_c.ok("schema", "apply").out[-1] == ASCII_ONLY  # said again at every apply: it is still true
+    assert ASCII_ONLY in bare_c.ok("schema", "status").out
+    # What the line is about: an accented capital in a target does not meet the rule written with the small letter.
+    bare_c.ok("policy", "set", "caf\u00e9/", "forbidden")
+    assert bare_c.as_owner("SELECT mg.category(U&'CAF\\00C9/x.md'), mg.category(U&'CAF\\00E9/x.md')") == [
+        ("needs_approval", "forbidden")]
+
+
+def test_schema_apply_and_status_say_nothing_of_it_where_the_database_folds_other_letters(bare):
+    if bare.sql(FOLDS_ASCII_ONLY) != [(False,)]:
+        pytest.skip("the default locale of this server folds ASCII letters only")
+    for command in ("apply", "apply", "status"):
+        assert not any("lower-cases ASCII letters only" in line for line in bare.ok("schema", command).out)
+    bare.ok("policy", "set", "caf\u00e9/", "forbidden")
+    assert bare.as_owner("SELECT mg.category(U&'CAF\\00C9/x.md')") == [("forbidden",)]
 
 
 def test_schema_apply_leaves_the_database_privileges_alone_after_the_first_installation(owned):
@@ -420,6 +459,30 @@ def test_scope_add_and_list(owned):
     assert any(line.split()[:2] == ["public", "0"] for line in listed)
     row = next(line for line in listed if line.startswith(name))
     assert row.split()[1] == "1" and "Money\\x1b[2K and 'contracts'" in row and "\x1b" not in row
+
+
+def test_scope_add_refuses_a_marker_role_that_was_there_and_can_log_in(owned):
+    name = owned.scope("odd")
+    role = sql.Identifier(f"mg_scope_{name}")
+    owned.sql(sql.SQL("CREATE ROLE {} LOGIN").format(role))
+    result = owned.run("scope", "add", name)
+    assert result.code == 1 and "scope add: nothing was changed" in result.err
+    assert "is not a plain marker role" in result.err and "NOLOGIN NOSUPERUSER" in result.err
+    assert "sqlstate=0P000" in owned.caplog.text
+    assert owned.sql("SELECT count(*) FROM mg.scopes WHERE name = %s", (name,)) == [(0,)]
+    owned.sql(sql.SQL("ALTER ROLE {} NOLOGIN").format(role))
+    assert owned.ok("scope", "add", name).out == [f"scope {name}: registered, marker role mg_scope_{name}"]
+
+
+def test_schema_apply_says_what_to_do_about_a_public_marker_role_that_can_log_in(owned):
+    owned.sql("ALTER ROLE mg_scope_public LOGIN")
+    try:
+        result = owned.run("schema", "apply")
+        assert result.code == 1 and "001_core.sql was not applied (rolled back)" in result.err
+        assert "mg_scope_public" in result.err and "NOLOGIN NOSUPERUSER" in result.err
+    finally:
+        owned.sql("ALTER ROLE mg_scope_public NOLOGIN")
+    owned.ok("schema", "apply")
 
 
 @pytest.mark.parametrize("name", ["Finance", "x; DROP SCHEMA mg CASCADE", 'a"b', "a'--", "9lives", "a" * 32, "",
@@ -781,6 +844,60 @@ def test_disable_quotes_a_role_name_that_needs_quoting(owned):
     assert owned.role("mg_reader") is not None and not (owned.folder / "odd.env").exists()
 
 
+def test_the_lists_show_what_the_read_wall_and_the_server_count_not_only_what_is_inherited(owned):
+    """mg.can_read asks pg_has_role(..., 'MEMBER'): a scope granted WITH ADMIN TRUE, INHERIT FALSE, SET FALSE is
+    read. The listing must show it, marked, and the same for a tool's group held that way, which the server counts
+    when it refuses the consumer."""
+    fin, journal = owned.scope("fin"), owned.scope("journal")
+    owned.ok("scope", "add", fin)
+    owned.ok("scope", "add", journal)
+    owned.add_note("Projects/plan.md", "public")
+    owned.add_note("Finance/budget.md", fin)
+    owned.add_note("Journal/day.md", journal)
+    alice, bob, tool = owned.name("alice"), owned.name("bob"), owned.name("writer")
+    owned.ok("consumer", "add", alice, "--scopes", journal)
+    owned.ok("consumer", "add", bob)
+    owned.ok("service", "add", "writer", tool)
+    dsn = owned.env_file(owned.folder / f"mg-consumer-{alice}.env")[f"MG_CONSUMER_{alice.upper()}_DSN"]
+    owned.env_file(owned.folder / f"mg-consumer-{bob}.env")
+    owned.env_file(owned.folder / f"mg-writer-{tool}.env")
+    assert readable(dsn) == ["Journal/day.md", "Projects/plan.md"]
+
+    def row(area, name):
+        listed = owned.ok(area, "list").out
+        return next(line for line in listed[1:] if line.split()[0] == name)
+
+    assert row("consumer", alice).split()[1:] == ["yes", "yes", "yes", "yes", "public,", journal, "-"]
+    owned.sql(sql.SQL("GRANT {} TO {} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE").format(
+        sql.Identifier(f"mg_scope_{fin}"), sql.Identifier(alice)))
+    assert owned.sql("SELECT pg_has_role(%s, %s, 'MEMBER'), pg_has_role(%s, %s, 'USAGE')",
+                     (alice, f"mg_scope_{fin}") * 2) == [(True, False)]
+    assert readable(dsn) == ["Finance/budget.md", "Journal/day.md", "Projects/plan.md"]  # the wall counts it
+    assert f"mg_scope_{fin}" not in owned.groups(alice)  # ... and it is not a membership that carries privileges
+    shown = row("consumer", alice)
+    assert f"public, {fin} (not inherited), {journal}" in shown and shown.split()[1:5] == ["yes"] * 4
+    assert row("consumer", bob).split()[1:] == ["yes", "yes", "yes", "yes", "public", "-"]  # the others as before
+
+    # A group of a tool held the same way gives nothing until the grant is altered; the server refuses the
+    # consumer for it today, so the list names it.
+    owned.sql(sql.SQL("GRANT mg_writer TO {} WITH INHERIT FALSE, SET FALSE").format(sql.Identifier(alice)))
+    owned.sql(sql.SQL("GRANT mg_proposer TO {} WITH INHERIT FALSE, SET FALSE").format(sql.Identifier(tool)))
+    assert row("consumer", alice).endswith("mg_writer (not inherited)")
+    assert row("service", tool).split()[1:] == ["yes", "yes", "writer", "mg_proposer", "(not", "inherited)"]
+    assert not any(line.split()[0] == alice for line in owned.ok("service", "list").out)  # no kind it can use
+    assert not any(line.split()[0] == tool for line in owned.ok("consumer", "list").out)
+
+    # The owner holds every role it created WITH ADMIN OPTION only: that alone makes nobody a consumer.
+    assert owned.sql("SELECT pg_has_role(%s, %s, 'MEMBER')", (owned.owner, f"mg_scope_{fin}")) == [(True,)]
+    for area in ("consumer", "service"):
+        assert not any(line.split()[0] == owned.owner for line in owned.ok(area, "list").out)
+    # rotate and disable go by the same memberships as before, and leave the odd grant where it is.
+    owned.ok("consumer", "rotate", alice, "--env-file", str(owned.folder / "again.env"))
+    again = owned.env_file(owned.folder / "again.env")[f"MG_CONSUMER_{alice.upper()}_DSN"]
+    assert readable(again) == ["Finance/budget.md", "Journal/day.md", "Projects/plan.md"]
+    assert f"{fin} (not inherited)" in row("consumer", alice)
+
+
 # -------------------------------------------------------------------------------------------------- services
 
 
@@ -1034,6 +1151,18 @@ def test_a_rule_stored_before_the_shape_was_asked_stops_schema_apply_until_the_o
 
     assert owned.ok("policy", "unset", "inbox").out[0].startswith("policy: inbox removed (was auto_approve)")
     owned.ok("policy", "set", "inbox/", "auto_approve")
+    # The table of the first version asked only for a length and no leading '/': a rule with '..', a backslash or
+    # a control character could be stored then, and stops the schema now. unset must be able to name those too.
+    old = ["a/../b/", "a..b", "a\\b/", "a\nb/", "a\x1b[2Kb/", "a\u2028b/"]
+    for prefix in old:
+        owned.as_owner("INSERT INTO mg.policy_rules VALUES (%s, 'forbidden')", (prefix,))
+    assert owned.run("schema", "apply").code == 1
+    for prefix in old:
+        assert owned.run("policy", "set", prefix, "forbidden").code == 2  # still not a rule one can write
+        result = owned.ok("policy", "unset", prefix)
+        assert " removed (was forbidden)" in result.out[0]
+        assert "\x1b" not in result.text and "\n" not in result.out[0] and "\u2028" not in result.text
+    assert owned.sql("SELECT path_prefix FROM mg.policy_rules ORDER BY 1") == [("Finance/",), ("inbox/",)]
     applied = owned.ok("schema", "apply")
     assert "applied 002_proposals.sql" in applied.out and "re-applied" in applied.text
     assert owned.sql("SELECT convalidated FROM pg_constraint WHERE conname = 'policy_rules_path_prefix_shape'") == [

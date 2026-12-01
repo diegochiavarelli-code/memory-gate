@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import os
+import signal
 import stat
 import unicodedata
 from datetime import UTC, datetime
@@ -298,10 +301,12 @@ def test_ends_with_block_detects_its_own_block_only():
     body = "Line one.\n\nLine three."
     base = "# Plan\n"
     text = append_block(base, render_block(5, body, "alice", WHEN))
-    assert ends_with_block(text, 5, body)
-    # Another date or consumer in the header still counts: a resumed claim may run on another day.
+    assert ends_with_block(text, 5, body) and ends_with_block(text, 5, body, "alice")
+    # Another date in the header still counts: a resumed claim may run on another day. Another consumer counts
+    # only for a caller that does not say whose block it is looking for.
     later = append_block(base, render_block(5, body, None, datetime(2027, 1, 1, tzinfo=UTC)))
-    assert ends_with_block(later, 5, body)
+    assert ends_with_block(later, 5, body) and ends_with_block(later, 5, body, None)
+    assert not ends_with_block(later, 5, body, "alice") and not ends_with_block(text, 5, body, "bob")
     assert not ends_with_block(text, 6, body)
     assert not ends_with_block(text, 5, body + " changed")
     assert not ends_with_block(text + "more\n", 5, body)
@@ -412,13 +417,13 @@ def test_is_block_is_the_block_and_nothing_else():
     body = "First paragraph.\n\nSecond paragraph."
     block = render_block(5, body, "alice", WHEN)
     closing = block[block.rindex("<!--"):]
-    assert is_block(block, 5, body)
-    assert not is_block(block, 6, body) and not is_block(block, 5, body + " changed")
-    assert not is_block("\n" + block, 5, body) and not is_block(block + "more\n", 5, body)
+    assert is_block(block, 5, body, "alice")
+    assert not is_block(block, 6, body, "alice") and not is_block(block, 5, body + " changed", "alice")
+    assert not is_block("\n" + block, 5, body, "alice") and not is_block(block + "more\n", 5, body, "alice")
     # The block, someone's text, then a copy of the body and of the closing line: the end looks right, the whole
     # is more than the block.
-    assert not is_block(block + "\nSomeone's line.\n\n" + body + "\n" + closing, 5, body)
-    assert not is_block(block.replace("## Added via Memory Gate", "## Added by hand"), 5, body)
+    assert not is_block(block + "\nSomeone's line.\n\n" + body + "\n" + closing, 5, body, "alice")
+    assert not is_block(block.replace("## Added via Memory Gate", "## Added by hand"), 5, body, "alice")
 
 
 @pytest.mark.parametrize(
@@ -530,18 +535,72 @@ def test_dry_run_plan_changes_nothing(vault, tmp_path):
 def test_find_block_anywhere_in_the_note():
     mine = render_block(7, "A new line.", "alice", WHEN)
     later = render_block(8, "Another line.", "bob", WHEN)
-    assert find_block("# Plan\n", 7, "A new line.") is None
-    assert find_block("# Plan\n\n" + mine, 7, "A new line.") is True
-    assert find_block("# Plan\n\n" + mine + "\n" + later, 7, "A new line.") is True  # followed by another block
-    assert find_block("# Plan\n\n" + mine + "\nA line typed by a person.\n", 7, "A new line.") is True
-    assert find_block("# Plan\n\n" + later, 7, "A new line.") is None
+    find = lambda text: find_block(text, 7, "A new line.", "alice")  # noqa: E731
+    assert find("# Plan\n") is None
+    assert find("# Plan\n\n" + mine) is True
+    assert find("# Plan\n\n" + mine + "\n" + later) is True  # followed by another block
+    assert find("# Plan\n\n" + mine + "\nA line typed by a person.\n") is True
+    assert find("# Plan\n\n" + later) is None
     edited = mine.replace("A new line.", "A new line, edited by hand.")
-    assert find_block("# Plan\n\n" + edited, 7, "A new line.") is False
-    assert find_block("# Plan\n\n<!-- memory-gate:proposal=7 -->\nnot a block\n", 7, "A new line.") is False
-    assert find_block("text <!-- memory-gate:proposal=7 -->\n", 7, "A new line.") is None  # not a line of its own
-    assert find_block("# Plan\n\n" + edited + "\n" + mine, 7, "A new line.") is True  # one exact block is enough
+    assert find("# Plan\n\n" + edited) is False
+    assert find("# Plan\n\n<!-- memory-gate:proposal=7 -->\nnot a block\n") is False
+    assert find("text <!-- memory-gate:proposal=7 -->\n") is None  # not a line of its own
+    assert find("# Plan\n\n" + edited + "\n" + mine) is True  # one exact block is enough
     assert ends_with_block("# Plan\n\n" + mine, 7, "A new line.")
     assert not ends_with_block("# Plan\n\n" + mine + "\n" + later, 7, "A new line.")
+
+
+# ------------------------------------------------------------- the header line is part of what makes a block "its"
+
+HEADER = "## Added via Memory Gate (2026-03-09 UTC, proposal 7, from alice)"
+NOT_THIS_HEADER = {
+    "another_proposal": "## Added via Memory Gate (2026-03-09 UTC, proposal 8, from alice)",
+    "number_with_a_zero": "## Added via Memory Gate (2026-03-09 UTC, proposal 07, from alice)",
+    "another_consumer": "## Added via Memory Gate (2026-03-09 UTC, proposal 7, from bob)",
+    "consumer_with_more": "## Added via Memory Gate (2026-03-09 UTC, proposal 7, from alice and bob)",
+    "unknown_consumer": "## Added via Memory Gate (2026-03-09 UTC, proposal 7, from unknown consumer)",
+    "short_date": "## Added via Memory Gate (2026-3-9 UTC, proposal 7, from alice)",
+    "words_for_a_date": "## Added via Memory Gate (yesterday UTC, proposal 7, from alice)",
+    "other_digits": "## Added via Memory Gate (\u0662\u0660\u0662\u0666-03-09 UTC, proposal 7, from alice)",
+    "no_utc": "## Added via Memory Gate (2026-03-09, proposal 7, from alice)",
+    "anything_in_brackets": "## Added via Memory Gate (approved by the owner)",
+    "text_after": "## Added via Memory Gate (2026-03-09 UTC, proposal 7, from alice) (checked)",
+    "text_before": "## Note. Added via Memory Gate (2026-03-09 UTC, proposal 7, from alice)",
+    "space_at_the_end": "## Added via Memory Gate (2026-03-09 UTC, proposal 7, from alice) ",
+}
+
+
+def test_the_header_the_writer_writes_is_the_one_it_looks_for():
+    mine = render_block(7, "A new line.", "alice", WHEN)
+    assert mine.split("\n")[1] == HEADER
+    another_day = mine.replace("2026-03-09", "2031-12-31")
+    for block in (mine, another_day):
+        assert is_block(block, 7, "A new line.", "alice")
+        assert find_block("# Plan\n\n" + block, 7, "A new line.", "alice") is True
+    nobody = render_block(7, "A new line.", None, WHEN)
+    assert is_block(nobody, 7, "A new line.", None) and not is_block(nobody, 7, "A new line.", "alice")
+    odd = "eve) (2026-01-01 UTC, proposal 9, from bob"  # a consumer name is one line; it may hold brackets
+    assert is_block(render_block(7, "A new line.", odd, WHEN), 7, "A new line.", odd)
+
+
+@pytest.mark.parametrize("header", NOT_THIS_HEADER.values(), ids=NOT_THIS_HEADER.keys())
+def test_a_block_under_another_header_is_not_this_items_block(vault, header):
+    """The markers carry the proposal's number and nothing else. A block that sits between them under a header of
+    another proposal, another consumer or no date was not written by the writer for this item: it is neither
+    taken for the item's block (and the item called written) nor is a second block put next to it."""
+    block = render_block(7, "A new line.", "alice", WHEN).replace(HEADER, header)
+    assert find_block("# Plan\n\n" + block, 7, "A new line.", "alice") is False
+    assert not is_block(block, 7, "A new line.", "alice")
+    path = vault / "Projects/plan.md"
+    path.write_text("# Plan\n\n" + block, encoding="utf-8")
+    before = path.read_bytes()
+    v = Vault(vault)
+    try:
+        assert code_of(v.apply, item(), WHEN) == "block_altered"
+        assert v.plan(item()).reason.startswith("block_altered:")
+    finally:
+        v.close()
+    assert path.read_bytes() == before
 
 
 def test_a_block_followed_by_other_text_is_not_written_again(vault):
@@ -621,3 +680,209 @@ def test_an_existing_note_keeps_its_own_mode_whatever_its_folder_has(vault):
     finally:
         v.close()
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+# ------------------------------------------------- the note is read as carefully as it was looked up (and no slower)
+
+
+@contextlib.contextmanager
+def within(seconds: int):
+    """Fail instead of waiting for ever: an alarm interrupts a system call that blocks."""
+    def too_long(signum, frame):
+        raise AssertionError(f"still blocked after {seconds} seconds")
+
+    previous = signal.signal(signal.SIGALRM, too_long)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def after_locate(monkeypatch, swap) -> list[int]:
+    """Run `swap` right after the first lookup of a target: the entry it found is no longer the one that is there.
+    Returns the list the lookups are counted in."""
+    real, calls = writer.locate, []
+
+    def locate_then_swap(root_fd, target):
+        loc = real(root_fd, target)
+        calls.append(1)
+        if len(calls) == 1:
+            swap()
+        return loc
+
+    monkeypatch.setattr(writer, "locate", locate_then_swap)
+    return calls
+
+
+@pytest.mark.parametrize("how", ["apply", "plan", "inspect"])
+def test_a_note_swapped_for_a_fifo_after_it_was_found_is_refused_without_waiting(vault, monkeypatch, how):
+    """Opening a FIFO for reading waits until someone opens it for writing. The writer would wait with the vault's
+    lock held, and `memory-gate-review show --vault` with it."""
+    path = vault / "Projects/plan.md"
+
+    def swap():
+        path.unlink()
+        os.mkfifo(path)
+
+    calls = after_locate(monkeypatch, swap)
+    v = Vault(vault)
+    try:
+        with within(10):
+            if how == "apply":
+                assert code_of(v.apply, item(), WHEN) == "not_a_file"
+            elif how == "plan":
+                assert v.plan(item()).reason.startswith("not_a_file:")
+            else:
+                assert inspect(vault, "Projects/plan.md").refused.startswith("not_a_file:")
+    finally:
+        v.close()
+    assert calls == [1] and stat.S_ISFIFO(path.lstat().st_mode)
+
+
+def test_a_note_swapped_for_a_folder_after_it_was_found_is_refused_and_no_descriptor_is_left(vault, monkeypatch):
+    path = vault / "Projects/plan.md"
+
+    def swap():
+        path.unlink()
+        path.mkdir()
+
+    after_locate(monkeypatch, swap)
+    before = len(os.listdir("/dev/fd"))
+    v = Vault(vault)
+    try:
+        assert code_of(v.apply, item(), WHEN) == "is_directory"
+    finally:
+        v.close()
+    assert len(os.listdir("/dev/fd")) == before and path.is_dir() and os.listdir(path) == []
+
+
+def test_a_note_replaced_after_it_was_found_is_looked_up_again(vault, monkeypatch):
+    """Another file under the same name (an editor that saves by renaming, or anyone): what the first lookup said
+    about the entry, its mode included, is about a file that is gone."""
+    path = vault / "Projects/plan.md"
+    path.chmod(0o644)
+
+    def swap():
+        other = vault / "Projects/saved-by-an-editor"
+        other.write_text("# Another file\n", encoding="utf-8")
+        other.chmod(0o600)
+        os.replace(other, path)
+
+    calls = after_locate(monkeypatch, swap)
+    v = Vault(vault)
+    try:
+        v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert calls == [1, 1]
+    assert path.read_text(encoding="utf-8") == "# Another file\n\n" + render_block(7, "A new line.", "alice", WHEN)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600  # the mode of the file that was read, not of the one replaced
+
+
+def test_a_note_that_keeps_being_replaced_fails_as_changed(vault, monkeypatch):
+    path = vault / "Projects/plan.md"
+    real = writer.locate
+
+    def locate_then_swap(root_fd, target):
+        loc = real(root_fd, target)
+        other = vault / "Projects/saved-by-an-editor"
+        other.write_bytes(path.read_bytes())
+        os.replace(other, path)
+        return loc
+
+    monkeypatch.setattr(writer, "locate", locate_then_swap)
+    before = path.read_bytes()
+    v = Vault(vault)
+    try:
+        assert code_of(v.apply, item(), WHEN) == "stale_base"
+        assert v.plan(item()).reason.startswith("stale_base:")
+    finally:
+        v.close()
+    assert path.read_bytes() == before
+    assert "changed" in inspect(vault, "Projects/plan.md").refused
+
+
+def test_a_note_replaced_by_the_same_text_right_before_the_rename_is_read_again(vault, monkeypatch):
+    """The re-read before the rename compares the file, not only its bytes: a replacement with the same text has
+    its own mode, and the note written over it would have taken the mode of the file that is gone."""
+    path = vault / "Projects/plan.md"
+    path.chmod(0o644)
+    real_read, calls = writer.read_note, []
+
+    def racing_read(loc):
+        calls.append(1)
+        if len(calls) == 2:  # the re-read right before the rename
+            other = vault / "Projects/saved-by-an-editor"
+            other.write_bytes(path.read_bytes())
+            other.chmod(0o600)
+            os.replace(other, path)
+        return real_read(loc)
+
+    monkeypatch.setattr(writer, "read_note", racing_read)
+    v = Vault(vault)
+    try:
+        v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert path.read_text(encoding="utf-8").count("<!-- memory-gate:proposal=7 -->") == 1
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert not [p for p in path.parent.iterdir() if p.name.startswith(".mg-")]
+
+
+def test_a_note_that_appears_between_the_lookup_and_the_read_is_appended_to(vault, monkeypatch):
+    """The lookup found no entry, the read finds a note: it is an existing note from then on, its own mode kept."""
+    path = vault / "Projects/fresh.md"
+
+    def appear():
+        path.write_text("# Fresh\n", encoding="utf-8")
+        path.chmod(0o640)
+
+    after_locate(monkeypatch, appear)
+    v = Vault(vault)
+    try:
+        v.apply(item(target="Projects/fresh.md"), WHEN)
+    finally:
+        v.close()
+    assert path.read_text(encoding="utf-8").startswith("# Fresh\n\n<!-- memory-gate:proposal=7 -->\n")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+
+
+# --------------------------------------------------------------------------- a note is a regular file, nothing more
+
+
+@pytest.mark.parametrize("special", [stat.S_ISUID, stat.S_ISGID, stat.S_ISVTX, stat.S_ISUID | stat.S_ISGID],
+                         ids=["set_user_id", "set_group_id", "sticky", "both"])
+def test_a_rewritten_note_keeps_its_permission_bits_and_no_special_bit(vault, special):
+    path = vault / "Projects/plan.md"
+    try:
+        path.chmod(0o750 | special)
+    except OSError:
+        pytest.skip("this user cannot set the bit here")
+    if stat.S_IMODE(path.stat().st_mode) != 0o750 | special:
+        pytest.skip("this file system does not keep the bit")
+    v = Vault(vault)
+    try:
+        v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert path.read_text(encoding="utf-8").endswith("<!-- /memory-gate:proposal=7 -->\n")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o750
+
+
+# ------------------------------------------------------------------------------------------------------ the log
+
+
+def test_the_target_in_the_debug_log_is_neutralised(vault, caplog):
+    """A valid target may hold a zero-width or a no-break space; a log is read in a terminal."""
+    target = "Projects/pl\u200ban\u00a0b.md"
+    v = Vault(vault)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="memory_gate.writer"):
+            v.apply(item(target=target), WHEN)
+    finally:
+        v.close()
+    messages = [r.getMessage() for r in caplog.records]
+    assert "proposal 7: target Projects/pl\\u200ban\\xa0b.md" in messages
+    assert all(m.isprintable() for m in messages)

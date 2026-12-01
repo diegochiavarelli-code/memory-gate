@@ -19,8 +19,9 @@
 -- claim to approved/failed and then requeues or rejects it. Nothing ever returns to pending. Every change bumps
 -- the revision by exactly one and writes a history row.
 -- A proposal is born approved/queued, decided by 'policy', only when its target is under an auto_approve prefix
--- AND its proposer can read nothing but the scope 'public' (mg.public_only); every other proposal is born
--- pending/none and waits for a person.
+-- AND its proposer can read nothing but the scope 'public' and is no more than a consumer (mg.public_only) AND the
+-- target is not an existing note of another scope (mg.outcomes_birth); every other proposal is born pending/none
+-- and waits for a person.
 -- Roles (all through SECURITY DEFINER functions with compare-and-swap on the revision; no direct UPDATE):
 --   mg_approver : mg.decide, mg.requeue, mg.release_stale; reads mg.approval_queue and mg.approved_unwritten.
 --   mg_writer   : mg.claim, mg.mark_written, mg.mark_failed; reads mg.write_queue and mg.my_claims.
@@ -86,10 +87,11 @@ COMMENT ON TABLE mg.outcomes IS
 COMMENT ON TABLE mg.outcome_history IS
   'Append-only log: one row when an outcome is created and one per change, with the login role that made it.';
 
--- Can this login role read nothing but the scope 'public'? Asked at the birth of an outcome: only such a
--- proposer may be approved by the policy alone. A role that reads a reserved scope can carry its text (by
--- confusion, or on an instruction it read in a note) into a proposal, and under an auto_approve prefix nobody
--- would stand between that text and a note everybody reads. A role that reads only 'public' has nothing to carry.
+-- Can this login role read nothing but the scope 'public', and is it nothing more than a consumer? Asked at the
+-- birth of an outcome: only such a proposer may be approved by the policy alone. A role that reads a reserved
+-- scope can carry its text (by confusion, or on an instruction it read in a note) into a proposal, and under an
+-- auto_approve prefix nobody would stand between that text and a note everybody reads. So can a role that reads
+-- the notes, or other consumers' proposals, by another road. A role that reads only 'public' has nothing to carry.
 --
 -- True only when every answer below is certain; in doubt the answer is false and the proposal waits for a person:
 --   * the role exists (a name that is unknown, dropped or NULL: false);
@@ -98,11 +100,43 @@ COMMENT ON TABLE mg.outcome_history IS
 --   * the role is a member of no other registered scope. Membership is asked as mg.can_read asks it
 --     (pg_has_role ... 'MEMBER'), so a membership that is indirect, or granted WITH INHERIT FALSE, counts: both
 --     let the role read the scope. A superuser is a member of every role;
---   * neither the role nor any role it is a member of holds SELECT on mg.notes or on one of its columns (a
---     superuser, a member of the owner or of pg_read_all_data, a sync role): it would read past the scopes.
---     Membership is asked with 'MEMBER' here too: one granted WITH INHERIT FALSE gives no privilege until the
---     role says SET ROLE, and then it gives them all.
--- Roles are looked up by oid, because pg_has_role with a name raises for a role that does not exist. STABLE,
+--   * mg_reader and mg_proposer both exist (without them this is not the schema the list below was written for);
+--   * no role in X is more than a consumer, where X is every role the role is a member of, asked with 'MEMBER'
+--     again: itself, what it reaches through other roles, and what was granted WITH INHERIT FALSE or SET FALSE
+--     (such a membership gives no privilege until the role says SET ROLE, or until the grant is altered, and then
+--     it gives them all). More than a consumer is a role that
+--       1. is a superuser, or has BYPASSRLS, CREATEROLE, REPLICATION or CREATEDB;
+--       2. is a predefined role of PostgreSQL, whichever it is (their names start with pg_, a prefix reserved for
+--          them): some read every table, some read the files of the server;
+--       3. is the group of a tool: mg_sync, mg_approver, mg_writer (the last two read other consumers' proposals
+--          in the queues) or mg_notifier;
+--       4. owns schema mg;
+--       5. holds in schema mg anything that is not in the list written out in the function, in `allowed`:
+--              SELECT   on the view readable_notes
+--              EXECUTE  on can_read(text), search(text, integer), search_config(),
+--                       propose(text, text, text, text, text), my_proposals(integer)
+--          and USAGE on the schema: all that these files grant to mg_reader and mg_proposer. Beyond a consumer's
+--          is: any other privilege on any table, view or sequence of the schema, or on a column of one (SELECT on
+--          mg.notes or on one of its columns, which was the whole of this test once, is one case of it); EXECUTE
+--          on any other function; CREATE on the schema; a privilege of the list, or USAGE on the schema, held
+--          WITH GRANT OPTION; and owning a table, a view, a sequence or a function of the schema (the owner of a
+--          function replaces its body, and every consumer executes it). What the role holds is asked with the
+--          has_*_privilege functions: a grant to PUBLIC, the owner's rights and what is inherited all count.
+--          The list is written out, and NOT read from the catalog as "whatever the two groups were granted",
+--          as it was at first: a yardstick read from the catalog moves with the mistake it should catch. After
+--          `GRANT SELECT ON mg.notes TO mg_reader` every consumer held what its group held, passed, and had its
+--          proposals approved by the policy while it read every note. A change of the grants at the end of
+--          these files must be made in this list and in the server's as well; a test compares the three.
+--          An object is recognised by its name inside the schema's oid and, for a function, by its argument
+--          types as oidvectortypes prints them under this function's own search_path.
+-- The server asks the same five of its own login on every connection (_VET in memory_gate/db.py): the two texts
+-- are one rule, and tests/db/test_more_than_a_consumer.py puts every case to both and compares both lists with
+-- the grants of a freshly applied schema.
+-- What it does NOT know: it is a photograph of the grants at the moment of the proposal, so a role that held a
+-- reserved scope until a minute ago and lost it passes, with whatever it read while it held it.
+-- Roles and objects are handed over as oids, because the functions raise for a name that does not exist; given an
+-- oid that is no longer there they answer NULL, which counts as held (IS NOT FALSE). MAINTAIN exists from
+-- PostgreSQL 17 and naming it on 16 is an error: it joins the list only where the server knows it. STABLE,
 -- SECURITY INVOKER, owner only: called by the trigger below, which runs as the owner.
 CREATE OR REPLACE FUNCTION mg.public_only(p_role text)
 RETURNS boolean
@@ -110,7 +144,10 @@ LANGUAGE plpgsql STABLE SECURITY INVOKER
 SET search_path = pg_catalog, mg, pg_temp
 AS $$
 DECLARE
-  v_role oid;
+  v_role  oid;
+  v_ns    oid;
+  v_owner oid;
+  v_base  oid[];
 BEGIN
   SELECT r.oid INTO v_role FROM pg_catalog.pg_roles r WHERE r.rolname = p_role;
   IF v_role IS NULL THEN
@@ -129,26 +166,115 @@ BEGIN
                 AND pg_has_role(v_role, g.oid, 'MEMBER') IS NOT FALSE) THEN
     RETURN false;
   END IF;
-  RETURN NOT EXISTS (SELECT 1
-                       FROM pg_catalog.pg_roles x
-                      WHERE has_any_column_privilege(x.oid, 'mg.notes'::regclass, 'SELECT') IS NOT FALSE
-                        AND pg_has_role(v_role, x.oid, 'MEMBER') IS NOT FALSE);
+  SELECT n.oid, n.nspowner INTO v_ns, v_owner FROM pg_catalog.pg_namespace n WHERE n.nspname = 'mg';
+  SELECT array_agg(b.oid) INTO v_base FROM pg_catalog.pg_roles b WHERE b.rolname IN ('mg_reader', 'mg_proposer');
+  IF v_ns IS NULL OR v_owner IS NULL OR v_base IS NULL OR cardinality(v_base) <> 2 THEN
+    RETURN false;
+  END IF;
+  RETURN NOT EXISTS (
+    WITH x AS (
+      SELECT m.oid, m.rolname::text AS name, m.rolsuper, m.rolbypassrls, m.rolcreaterole, m.rolreplication,
+             m.rolcreatedb
+        FROM pg_catalog.pg_roles m
+       WHERE pg_has_role(v_role, m.oid, 'MEMBER') IS NOT FALSE
+    ), privilege (name, asked) AS (
+      VALUES ('SELECT', 'column'), ('INSERT', 'column'), ('UPDATE', 'column'), ('REFERENCES', 'column'),
+             ('DELETE', 'table'), ('TRUNCATE', 'table'), ('TRIGGER', 'table'),
+             ('USAGE', 'sequence'), ('SELECT', 'sequence'), ('UPDATE', 'sequence')
+      UNION ALL
+      SELECT 'MAINTAIN', 'table' WHERE current_setting('server_version_num')::integer >= 170000
+    ), allowed (kind, name, arguments, privilege) AS (
+      VALUES ('view', 'readable_notes', '', 'SELECT'),
+             ('function', 'can_read', 'text', 'EXECUTE'),
+             ('function', 'search', 'text, integer', 'EXECUTE'),
+             ('function', 'search_config', '', 'EXECUTE'),
+             ('function', 'propose', 'text, text, text, text, text', 'EXECUTE'),
+             ('function', 'my_proposals', 'integer', 'EXECUTE')
+    )
+    SELECT 1
+      FROM x
+     WHERE x.rolsuper OR x.rolbypassrls OR x.rolcreaterole OR x.rolreplication OR x.rolcreatedb
+        -- not a privilege of schema mg, and worth all of them: it switches off every trigger of a session
+        OR has_parameter_privilege(x.oid, 'session_replication_role', 'SET') IS NOT FALSE
+        OR starts_with(x.name, 'pg_')
+        OR x.name IN ('mg_sync', 'mg_approver', 'mg_writer', 'mg_notifier')
+        OR x.oid = v_owner
+    UNION ALL
+    SELECT 1
+      -- A privilege of the list is asked WITH GRANT OPTION: holding it is a consumer's, passing it on is not.
+      FROM pg_catalog.pg_class c
+      JOIN privilege p ON (p.asked = 'sequence') = (c.relkind = 'S')
+     CROSS JOIN LATERAL (
+           SELECT p.name || CASE WHEN EXISTS (SELECT 1 FROM allowed a
+                                               WHERE a.kind = 'view' AND c.relkind = 'v'
+                                                 AND a.name = c.relname AND a.privilege = p.name)
+                                 THEN ' WITH GRANT OPTION' ELSE '' END) AS beyond_it (privilege)
+     WHERE c.relnamespace = v_ns
+       AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+       AND EXISTS (SELECT 1 FROM x
+                    WHERE CASE p.asked
+                          WHEN 'column' THEN has_any_column_privilege(x.oid, c.oid, beyond_it.privilege)
+                          WHEN 'table' THEN has_table_privilege(x.oid, c.oid, beyond_it.privilege)
+                          ELSE has_sequence_privilege(x.oid, c.oid, beyond_it.privilege) END IS NOT FALSE)
+    UNION ALL
+    SELECT 1
+      FROM pg_catalog.pg_proc f
+     CROSS JOIN LATERAL (
+           SELECT CASE WHEN EXISTS (SELECT 1 FROM allowed a
+                                     WHERE a.kind = 'function' AND a.name = f.proname
+                                       AND a.arguments = oidvectortypes(f.proargtypes))
+                       THEN 'EXECUTE WITH GRANT OPTION' ELSE 'EXECUTE' END) AS beyond_it (privilege)
+     WHERE f.pronamespace = v_ns
+       AND EXISTS (SELECT 1 FROM x WHERE has_function_privilege(x.oid, f.oid, beyond_it.privilege) IS NOT FALSE)
+    UNION ALL
+    SELECT 1
+      FROM x
+     WHERE has_schema_privilege(x.oid, v_ns, 'CREATE, USAGE WITH GRANT OPTION') IS NOT FALSE
+    UNION ALL
+    SELECT 1
+      FROM x, pg_catalog.pg_class c
+     WHERE c.relnamespace = v_ns AND c.relowner = x.oid
+    UNION ALL
+    SELECT 1
+      FROM x, pg_catalog.pg_proc f
+     WHERE f.pronamespace = v_ns AND f.proowner = x.oid);
 END
 $$;
 
--- Birth of an outcome, right after the proposal row. Under an auto_approve prefix the proposal of a role that
--- reads nothing but 'public' goes straight to the write queue, decided by 'policy'; the same proposal from any
--- other role is born pending, exactly as under needs_approval. The role asked about is the consumer recorded on
--- the proposal: mg.propose stores session_user there, and it is the name the approver sees. The proposer learns
--- nothing new: it already reads decision and execution of its own proposals. Runs as the inserting role (the
--- owner, through mg.propose).
+-- Birth of an outcome, right after the proposal row. A proposal goes straight to the write queue, decided by
+-- 'policy', only when all three of these hold:
+--   * its target is under an auto_approve prefix;
+--   * its proposer reads nothing but 'public' and is nothing more than a consumer (mg.public_only above);
+--   * the text does not land in a reserved note: mg.notes holds no row for the target with a scope other than
+--     'public'. Without this, text that no person read was appended to an existing note of a reserved scope
+--     whenever the owner had put that path under auto_approve. The note is found as the approver's views find it:
+--     by its exact path, the target brought to NFC, because paths in mg.notes are NFC and the writer writes to the
+--     NFC form.
+-- Every other proposal is born pending, exactly as under needs_approval. What the database cannot judge stays as
+-- it was: a target with no row in mg.notes is a note that does not exist yet, or one the sync has not copied (or
+-- one the vault's file system reaches under another spelling, which the writer refuses), and nothing here says
+-- which scope it will have.
+-- The role asked about is the consumer recorded on the proposal: mg.propose stores session_user there, and it is
+-- the name the approver sees. The proposer learns little that is new: it already reads decision and execution of
+-- its own proposals, and a proposal that waits under an auto_approve prefix tells it only that a person will look.
+-- Runs as the inserting role: the owner, through mg.propose, which is SECURITY DEFINER. Nobody else holds INSERT
+-- on mg.proposals; a role that was given it by mistake can run neither mg.category nor mg.public_only, cannot
+-- read mg.notes and cannot insert into mg.outcomes, so its insert fails here and no outcome is born at all.
 CREATE OR REPLACE FUNCTION mg.outcomes_birth()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER
 SET search_path = pg_catalog, mg, pg_temp
 AS $$
+DECLARE
+  v_by_policy boolean := false;
 BEGIN
   IF mg.category(NEW.target_path) = 'auto_approve' AND mg.public_only(NEW.consumer) THEN
+    v_by_policy := NOT EXISTS (SELECT 1
+                                 FROM mg.notes n
+                                WHERE n.path = normalize(NEW.target_path, NFC)
+                                  AND n.scope IS DISTINCT FROM 'public');
+  END IF;
+  IF v_by_policy IS TRUE THEN
     INSERT INTO mg.outcomes (proposal_id, decision, execution, decided_by, decided_at)
     VALUES (NEW.id, 'approved', 'queued', 'policy', now());
   ELSE

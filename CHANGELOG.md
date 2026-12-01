@@ -13,9 +13,11 @@ The first version. Nothing has been published yet; this is what exists on `main`
 - Six group roles with minimal privileges: `mg_reader`, `mg_sync`, `mg_proposer`, `mg_approver`, `mg_writer`,
   `mg_notifier`.
 - Immutable proposals with idempotency keys, a path policy (`needs_approval`, `auto_approve`, `forbidden`) and a
-  daily cap per consumer. A policy rule names a folder (`Name/`) or one note (`Name.md`), and `auto_approve`
-  decides alone only for a proposer that reads nothing but the scope `public`. One rule per folder or note:
-  a second one in another spelling (letter case, Unicode form) is refused.
+  daily cap per consumer, which holds for SQL clients too (`mg.propose` works in a fresh read committed
+  transaction only). A policy rule names a folder (`Name/`) or one note (`Name.md`), and `auto_approve` decides alone only
+  for a proposer that reads nothing but the scope `public` and can do nothing more than a consumer, and never for
+  a note the database holds in another scope. One rule per folder or note: a second one in another spelling
+  (letter case, Unicode form) is refused. `mg.scope_add` refuses a marker role that can log in.
 - Outcomes with a revision-checked state machine, a claim for the writer, and an append-only history.
 - Every file can be re-applied, by a dedicated owner that is not a superuser.
 
@@ -24,20 +26,26 @@ The first version. Nothing has been published yet; this is what exists on `main`
 - `memory-gate`: MCP server over streamable HTTP with bearer tokens, one database role per consumer, and the tools
   `search`, `fetch`, `recent`, `propose`, `my_proposals`. `fetch` returns a bounded slice (`offset`, `max_chars`:
   default 20,000, at most 200,000) and says how long the note is. On every connection the server refuses a
-  consumer whose role is more than a consumer (a superuser, a privileged attribute, a tool role, the owner).
+  consumer whose role can do more than a consumer: the role or any role it is a member of has a privileged
+  attribute, is a predefined `pg_*` role, a tool's group or the owner, or holds in schema `mg` anything outside
+  the written list of a consumer's privileges. `my_proposals` carries an untrusted-data notice.
 - `memory-gate --stdio --consumer NAME`: local stdio mode for one consumer, without a token; the client holds
   that consumer's database credential.
 - `memory-gate-admin`: setup as the schema owner without typing SQL (schema, scopes, consumers, services, path
-  policy); secrets go to mode-600 files, and the server receives only a SCRAM-SHA-256 verifier. The schema files
+  policy); secrets go to mode-600 files, and the server receives only a SCRAM-SHA-256 verifier. The lists show
+  scopes as the read wall counts them, memberships that are not inherited included. The schema files
   ship inside the package, the image installs from `uv.lock`, and `release.yml` publishes on a `v*` tag.
 - `memory-gate-sync`: one-way copy of a folder of Markdown notes into the database, with scopes by path prefix.
   The folder is read through directory descriptors: a folder or file swapped for a symbolic link during a run is
   never followed. A prefix must end with `/` (a folder) or `.md` (one note), and `default` must be written in the
-  scopes file.
-- `memory-gate-review`: terminal tool for the approver, with proposal text neutralised for the terminal, and a
-  warning when a proposal targets a note its author cannot read.
+  scopes file. A row never changes scope without its file having been read in the same run: when the rules give
+  another scope to a note the run could not read, its row is withdrawn until it can.
+- `memory-gate-review`: terminal tool for the approver, with proposal text neutralised for the terminal, no row
+  of any view left to the terminal to wrap, and a warning when a proposal targets a note its author cannot read.
+- Every tool refuses to run with a database role that is more than a member of its own group.
 - `memory-gate-writer`: append-only writer with path checks that never follow symbolic links nor reach a folder
-  through another spelling of its name, `base_hash` checks, crash recovery and one git commit per write.
+  through another spelling of its name, `base_hash` checks, crash recovery and one git commit per write, built
+  from the bytes written and on top of the commit the writer saw.
 - `memory-gate-pending`: says whether proposals wait (exit 0 or 10) for a scheduled job; `mg_notifier` may call
   only `mg.pending_summary()` (counts and times).
 - `memory-gate-verify`: read-only verifier of the catalog, the privilege matrix, the memberships, the effective

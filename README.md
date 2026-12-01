@@ -160,7 +160,7 @@ Each line is an invariant, the mechanism that holds it, and the row of the test 
 | Note text, tokens and DSNs stay out of logs and error messages | One metadata line per call. Database errors are reduced to a class and a code. Client messages are fixed texts | [T10](docs/threat-tests.md#t10) |
 | The wall can be checked from outside | `memory-gate-verify` checks roles, memberships, the effective privileges of every role, triggers and rules against an expected file, and probes as each consumer. It does not compare the text of functions and views with the shipped schema (V5) | [T11](docs/threat-tests.md#t11), [T12](docs/threat-tests.md#t12) |
 
-**Not covered.** The full list, 66 items by category, is in [docs/threat-model.md](docs/threat-model.md). The ones
+**Not covered.** The full list, 73 items by category, is in [docs/threat-model.md](docs/threat-model.md). The ones
 to know before you rely on this:
 
 - The operating system user that runs the tools, the schema owner and any database superuser are outside the
@@ -173,7 +173,12 @@ to know before you rely on this:
 - The server speaks plain HTTP and has no rate limit: it needs a reverse proxy in front.
 - A person who approves without reading approves anything. Persuasive but visible text is not detected.
 - Paths the owner marks `auto_approve` are written without a person when the proposer reads nothing but
-  `public`. The outcome of an approved proposal lets its author probe notes it cannot read.
+  `public` and the target is not a note known to be reserved. The outcome of an approved proposal lets its author
+  probe notes it cannot read.
+- A client that holds a database credential (stdio mode, or a stolen DSN) can tell a hidden note from a missing
+  one with `EXPLAIN ANALYZE`. The read tools of the server cannot.
+- Letter case in paths is compared by three rules (database, sync, file system): name the folders of policy
+  rules and reserved scopes with ASCII letters.
 - The guard hooks for coding agents in `kit/hooks/` are heuristics with a documented list of bypasses. File
   permissions are the boundary there.
 - Answer times are not equalised between a hidden note and a missing one.
@@ -196,8 +201,10 @@ describes the neighbouring kinds of tools and compares one named project, fact b
 - **Not audited by a third party.** The evidence is the test suite and the verifier.
 - **In scope:** fixes to the invariants above, to the tools and to the documentation.
 - **Planned next:** OAuth, which hosted clients such as ChatGPT require for a protected server, an optional
-  search by meaning, and refused proposals that are stored and counted, so that the answer under a `forbidden`
-  prefix stops being a free probe (D11).
+  search by meaning, refused proposals that are stored and counted, so that the answer under a `forbidden`
+  prefix stops being a free probe (D11), reads through functions instead of a view, so that a client with a
+  database credential no longer sees the executor's counts (D10), and one rule for letter case shared by the
+  database and the sync (D9).
 - **Out of scope for now:** several vaults in one deployment, a web interface, a hosted service, Windows.
 
 Platforms. The package needs Python 3.12 or later, and the schema PostgreSQL 16 or later. The CI workflow

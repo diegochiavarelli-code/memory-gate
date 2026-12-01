@@ -37,24 +37,35 @@ Checks, each one a failure with a reason code (the reason is visible to the appr
                               fake a block; see validation.marker_form)
     target_missing            base_hash is set but the note does not exist
     stale_base                the note's sha256 differs from base_hash, or the note changed while being written
+                              (other bytes, or another file under the same name)
     base_hash_required        --require-base-hash and the proposal has no base_hash for an existing note
     too_large, not_text       the existing note is over MAX_NOTE_BYTES or not UTF-8
-    block_altered             the note already has a block marked with this proposal's id whose text differs
-    target_uncommitted        (git) the note has changes that are not committed
-    git_failed                (git) add or commit failed: the note is restored and unstaged
+    block_altered             the note already has a block marked with this proposal's id whose text or header
+                              line differs
+    target_uncommitted        (git) the note differs from the last commit: changed, not tracked yet, in the
+                              commit and missing from the folder, or renamed (git has the note, or a folder on the
+                              way to it, under another letter case than the folder has)
+    git_failed                (git) the commit could not be made, the branch moved meanwhile, or git holds the
+                              path under another spelling by then: the note is restored
     io_error                  the file system refused (the errno name is in the reason)
 
 Writes are atomic: a hidden temporary file in the same folder, fsync, then rename over the note (an existing note
-keeps its mode; a new note takes the permissions of its folder, without the execute bits, and is linked into place
-without overwriting anything). The note is re-read
-right before the rename, and if it changed in the meantime the write is retried (no base_hash) or fails stale_base.
+keeps its nine permission bits and no set-user-ID, set-group-ID or sticky bit; a new note takes the permissions of
+its folder, without the execute bits, and is linked into place without overwriting anything). The note is opened
+without following a link and without waiting (a FIFO put in its place is refused, not waited for), and it must be
+the file the lookup found. It is re-read right before the rename, and if it changed in the meantime (other bytes,
+or another file under its name) the write is retried (no base_hash) or fails stale_base.
 Writers on the same vault and machine are serialised with flock on the vault folder.
 
-Crash recovery: if a note already ends with the exact block of the item (marker, header line, same text), nothing
-is written again and the item is marked written. This covers a crash between the write and mark_written.
+Crash recovery: if a note already holds the exact block of the item (marker, the header line the writer writes for
+this proposal and this consumer, whatever its date, and the same text), nothing is written again and the item is
+marked written. This covers a crash between the write and mark_written.
 
 Git (on with --git, off with --no-git, by default on when the vault is inside a git work tree): each write is
-committed alone, `git add -- PATH` and `git commit -- PATH`, hooks disabled, author and committer
+committed alone, and the commit is built from the bytes the writer wrote, not from what the note's file holds a
+moment later: `git hash-object` of those bytes, a tree made in a temporary index from the commit the checks saw,
+`git commit-tree`, then `git update-ref`, which moves the branch only if it is still at that commit. The work
+tree's own index is brought in step for that one path at the very end. Hooks disabled, author and committer
 "Memory Gate writer <writer@memory-gate.invalid>", message "memory-gate: proposal ID from CONSUMER". written_ref is
 the commit id; without git it is "sha256:<hash of the new file>". The run refuses to start (exit 2) when the work
 tree has staged changes other than the notes of this writer's own unfinished claims.
@@ -78,6 +89,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
@@ -122,6 +135,8 @@ def _inherited_bits(dir_fd: int) -> int:
 
 
 ATTEMPTS = 3  # re-reads when a note without base_hash changes while it is being written
+INDEX_ATTEMPTS = 3  # tries to bring git's index in step after a commit (another git command may hold its lock)
+INDEX_RETRY_SECONDS = 0.3
 
 # Lost claims: another writer took the item, or the approver changed it, between the queue read and the claim.
 _LOST = {"MG409", "MG422", "MG423", "MG404"}
@@ -138,7 +153,8 @@ _REASONS = {
     "other_spelling": "a folder or note on the target path exists only under another spelling (letter case or a "
                       "look-alike letter); use the spelling the vault has",
     "block_altered": "the note already has a block marked with this proposal's id, and it is not this proposal's "
-                     "text (edited, or marked by hand): look at the note before deciding again",
+                     "text under this proposal's header (edited, or marked by hand): look at the note before "
+                     "deciding again",
     "body_contains_marker": "the text contains the reserved marker 'memory-gate:proposal=' or the heading of a "
                             "writer's block ('Added via Memory Gate (')",
     "target_missing": "base_hash is set but the note does not exist",
@@ -146,7 +162,9 @@ _REASONS = {
     "base_hash_required": "the note exists and the proposal has no base_hash (--require-base-hash)",
     "too_large": "the note is too large",
     "not_text": "the note is not UTF-8 text",
-    "target_uncommitted": "the note has changes that are not committed to git",
+    "target_uncommitted": "the note differs from the last git commit (changed, not committed yet, missing from "
+                          "the folder, or renamed: git has it, or a folder on the way to it, under another letter "
+                          "case)",
     "git_failed": "git failed; the note was left as it was before the write",
     "io_error": "the file system refused the write",
 }
@@ -175,6 +193,13 @@ class _Changed(Exception):
 
 
 # ------------------------------------------------------------------------------------------------- block format
+
+
+def _shown(path: str) -> str:
+    """A path as a log line may hold it, like the sync's: one line, every control, format and invisible character
+    as a visible escape (a target is chosen by a consumer, a file name by whoever can write in the vault, and a
+    log is read in a terminal), and the lone surrogates of a name that is not UTF-8 escaped too."""
+    return neutralise(path, single_line=True).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def consumer_label(consumer: str | None) -> str:
@@ -213,13 +238,41 @@ def append_block(existing: str, block: str) -> str:
     return existing + separator(existing) + block
 
 
-def find_block(text: str, proposal_id: int, body: str) -> bool | None:
+class _AnyConsumer:
+    """Stands for "whatever consumer the header names" in ends_with_block."""
+
+
+ANY_CONSUMER = _AnyConsumer()
+_HEADING = "## Added via Memory Gate ("
+_HEADER_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # ASCII digits only: `\d` would take any script's
+
+
+def _is_header(line: str, proposal_id: int, consumer: str | None | _AnyConsumer) -> bool:
+    """True when `line` is the header render_block() writes for this proposal and this consumer, on any date.
+
+    The markers around a block carry the proposal's number only, and anyone who can write in the vault can type
+    them. The header is what a reader sees of a block: one that names another proposal or another consumer, or
+    has anything else between its brackets, is not a line the writer wrote for this item, and a block under it is
+    not this item's block. So nothing looser than the writer's own line is accepted."""
+    if not line.startswith(_HEADING):
+        return False
+    date, rest = line[len(_HEADING):len(_HEADING) + 10], line[len(_HEADING) + 10:]
+    if _HEADER_DATE.fullmatch(date) is None:
+        return False
+    start = f" UTC, proposal {proposal_id}, from "
+    if isinstance(consumer, _AnyConsumer):
+        return rest.startswith(start) and rest.endswith(")") and len(rest) > len(start) + 1 and "\n" not in rest
+    return rest == f"{start}{consumer_label(consumer)})"
+
+
+def find_block(text: str, proposal_id: int, body: str, consumer: str | None | _AnyConsumer) -> bool | None:
     """Whether `text` already holds the block of this proposal, anywhere in the note.
 
-    True: the whole block is there (any date and consumer in the header), so there is nothing to write. None: the
-    note has no line that opens a block for this proposal. False: such a line is there, but what follows is not this
-    proposal's block (someone edited it, or the line was put there by hand): appending a second block with the same
-    id would be wrong, and so would calling the item written.
+    True: the whole block is there, under the header the writer writes for this proposal and this consumer (any
+    date: a resumed claim may run on another day), so there is nothing to write. None: the note has no line that
+    opens a block for this proposal. False: such a line is there, but what follows is not this proposal's block
+    (someone edited it, the header is another one, or the line was put there by hand): appending a second block
+    with the same id would be wrong, and so would calling the item written.
 
     The block need not be the last thing in the note. A write whose outcome was never recorded (a crash, or a
     claim released while the writer was still at work) can be followed by other writes to the same note before the
@@ -232,29 +285,31 @@ def find_block(text: str, proposal_id: int, body: str) -> bool | None:
         if start == 0 or text[start - 1] == "\n":  # the marker is a line of its own
             seen = True
             header, sep, rest = text[start + len(opening):].partition("\n\n")
-            if (sep and header.startswith("## Added via Memory Gate (") and header.endswith(")")
-                    and "\n" not in header and ("\n" + rest).startswith(tail)):
+            if sep and _is_header(header, proposal_id, consumer) and ("\n" + rest).startswith(tail):
                 return True
         start = text.find(opening, start + 1)
     return False if seen else None
 
 
-def is_block(text: str, proposal_id: int, body: str) -> bool:
+def is_block(text: str, proposal_id: int, body: str, consumer: str | None) -> bool:
     """True when `text` is exactly the block of this proposal, from its opening marker to the newline after the
-    closing one, and nothing else."""
+    closing one, under the header the writer writes for this proposal and this consumer, and nothing else."""
     opening = f"<!-- {MARKER}{proposal_id} -->\n"
     if not text.startswith(opening):
         return False
     header, sep, rest = text[len(opening):].partition("\n\n")
-    return (bool(sep) and header.startswith("## Added via Memory Gate (") and header.endswith(")")
-            and "\n" not in header and rest == f"{body}\n<!-- /{MARKER}{proposal_id} -->\n")
+    return (bool(sep) and _is_header(header, proposal_id, consumer)
+            and rest == f"{body}\n<!-- /{MARKER}{proposal_id} -->\n")
 
 
-def ends_with_block(text: str, proposal_id: int, body: str) -> bool:
-    """True when `text` ends with the block of this proposal (any date and consumer in the header)."""
+def ends_with_block(text: str, proposal_id: int, body: str,
+                    consumer: str | None | _AnyConsumer = ANY_CONSUMER) -> bool:
+    """True when `text` ends with the block of this proposal (any date in the header; any consumer too, unless
+    one is given). The writer itself never asks without the consumer: this is for whoever checks a note from
+    outside and knows the proposal's number and text only."""
     tail = f"\n{body}\n<!-- /{MARKER}{proposal_id} -->\n"
     return text.endswith(tail) and find_block(text[text.rfind(f"<!-- {MARKER}{proposal_id} -->\n"):],
-                                              proposal_id, body) is True
+                                              proposal_id, body, consumer) is True
 
 
 # ---------------------------------------------------------------------------------------------- path resolution
@@ -322,12 +377,15 @@ def _open_folder(name: str, dir_fd: int, expected: os.stat_result) -> int:
 @dataclass
 class Location:
     """Where a target lives. `dir_fd` is the deepest existing folder on the way (the note's folder when every
-    folder exists); `missing` are the folders still to create below it; `name` is the note's on-disk name."""
+    folder exists); `missing` are the folders still to create below it; `name` is the note's on-disk name.
+
+    `stat` says which file the note is: the lstat of the lookup at first, then the fstat of the file read_note()
+    actually read, then that of the file the writer put in its place. Every later read is compared with it."""
 
     dir_fd: int
     missing: list[str]
     name: str
-    stat: os.stat_result | None  # the note's lstat, None when it does not exist
+    stat: os.stat_result | None  # the note as a file (kind, device, inode, mode); None when it does not exist
     rel: str  # on-disk relative path (POSIX), for git and DEBUG logs
 
     @property
@@ -377,27 +435,52 @@ def locate(root_fd: int, target: str) -> Location:
         raise
 
 
+def _read_at_most(fd: int, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    while limit > 0:
+        chunk = os.read(fd, min(limit, 1 << 20))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        limit -= len(chunk)
+    return b"".join(chunks)
+
+
 def read_note(loc: Location) -> bytes | None:
-    """The note's bytes (None when it does not exist), opened with O_NOFOLLOW relative to its folder."""
+    """The note's bytes (None when it does not exist), read only if it is still the file `loc` says it is.
+
+    Opened relative to its folder, like the sync opens a note. O_NOFOLLOW: an entry swapped for a symbolic link
+    since the lookup is not followed. O_NONBLOCK: one swapped for a FIFO does not make the open wait for a writer
+    that never comes, with the vault's lock held (it has no effect on reading a regular file). Then the descriptor
+    is compared with what the lookup or the last read saw: another kind of file is refused, another file under
+    the same name raises _Changed, and the caller looks the target up again. On success `loc.stat` is the fstat
+    of the file that was read, so that its mode, not the mode of an entry that may be gone, is what a rewrite
+    keeps."""
     if loc.missing:
         return None
     try:
-        fd = os.open(loc.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=loc.dir_fd)
+        fd = os.open(loc.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=loc.dir_fd)
     except FileNotFoundError:
         return None
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):  # a symbolic link: Linux says ELOOP, FreeBSD EMLINK
             raise Refused("symlink") from None
         raise
-    with os.fdopen(fd, "rb") as fh:
-        st = os.fstat(fh.fileno())
+    try:
+        # Checked before anything is read, and closed here on every path.
+        st = os.fstat(fd)
         if stat.S_ISDIR(st.st_mode):
             raise Refused("is_directory")
         if not stat.S_ISREG(st.st_mode):
             raise Refused("not_a_file")
-        data = fh.read(MAX_NOTE_BYTES + 1)
+        if loc.stat is not None and (st.st_dev, st.st_ino) != (loc.stat.st_dev, loc.stat.st_ino):
+            raise _Changed()
+        data = _read_at_most(fd, MAX_NOTE_BYTES + 1)
+    finally:
+        os.close(fd)
     if len(data) > MAX_NOTE_BYTES:
         raise Refused("too_large")
+    loc.stat = st
     return data
 
 
@@ -421,18 +504,23 @@ def inspect(vault: Path, target: str) -> Inspection:
     except OSError:
         return Inspection(refused="the vault folder cannot be opened")
     try:
-        loc = locate(root_fd, target)
-        try:
-            data = read_note(loc)
-        finally:
-            loc.close()
+        for _ in range(ATTEMPTS):
+            loc = locate(root_fd, target)
+            try:
+                data = read_note(loc)
+            except _Changed:  # replaced between the lookup and the read: look it up again
+                continue
+            finally:
+                loc.close()
+            return Inspection(refused=None, exists=data is not None,
+                              sha256=None if data is None else sha256_hex(data))
+        return Inspection(refused="the note changed while it was being read; look again")
     except Refused as exc:
         return Inspection(refused=exc.reason)
     except OSError as exc:
         return Inspection(refused=f"io_error: {_REASONS['io_error']} ({errno.errorcode.get(exc.errno or 0, '?')})")
     finally:
         os.close(root_fd)
-    return Inspection(refused=None, exists=data is not None, sha256=None if data is None else sha256_hex(data))
 
 
 # ------------------------------------------------------------------------------------------------------- items
@@ -484,6 +572,25 @@ def _git_env() -> dict[str, str]:
     return env
 
 
+def _caseless(name: str) -> str:
+    """A name with letter case and the form of its accents taken out (Unicode case folding of the decomposed
+    name): two names are compared with this when the question is whether a file system that folds letter case
+    takes them for one. It folds at least what such a file system folds: git's own comparison under
+    core.ignorecase looks at the letters A to Z only, APFS at every cased letter."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name).casefold())
+
+
+def _one_file(folder: str, name: str, other: str) -> bool:
+    """Whether the two names open the very same entry of `folder`: the file system's own answer to "is this the
+    same name". False when either one opens nothing."""
+    try:
+        a = os.stat(os.path.join(folder, name), follow_symlinks=False)
+        b = os.stat(os.path.join(folder, other), follow_symlinks=False)
+    except (OSError, ValueError):
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
 class Git:
     """git in the vault work tree. Hooks, signing, fsmonitor and automatic maintenance are off for every call.
 
@@ -495,15 +602,19 @@ class Git:
     def __init__(self, vault: Path, executable: str = "git") -> None:
         self.vault = vault
         self.executable = executable
+        self._prefix: str | None = None
+        self._ignorecase: bool | None = None
 
-    def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    def run(self, *args: str, check: bool = True, env: Mapping[str, str] | None = None,
+            stdin: bytes | None = None) -> subprocess.CompletedProcess:
         cmd = [
             self.executable, "-C", str(self.vault),
             "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false",
             "-c", "gc.auto=0", "-c", "maintenance.auto=false",
             *args,
         ]
-        proc = subprocess.run(cmd, capture_output=True, env=_git_env(), timeout=120, check=False)
+        proc = subprocess.run(cmd, capture_output=True, env={**_git_env(), **(env or {})}, input=stdin, timeout=120,
+                              check=False)
         if check and proc.returncode != 0:
             # The command name only: git's own messages can quote paths.
             raise GitError(f"git {args[0]} failed with exit code {proc.returncode}")
@@ -521,7 +632,10 @@ class Git:
 
     def prefix(self) -> str:
         """The vault's path inside the repository ('' at the top level), with a trailing '/'."""
-        return self.run("rev-parse", "--show-prefix").stdout.decode("utf-8", "surrogateescape").strip()
+        if self._prefix is None:
+            out = self.run("rev-parse", "--show-prefix").stdout.decode("utf-8", "surrogateescape")
+            self._prefix = out.removesuffix("\n")
+        return self._prefix
 
     def staged(self) -> list[str]:
         """Repository-relative paths with staged changes."""
@@ -529,28 +643,224 @@ class Git:
         return [p.decode("utf-8", "surrogateescape") for p in out.split(b"\0") if p]
 
     def dirty(self, rel: str) -> bool:
-        """The note differs from HEAD in the index or the work tree, or is untracked."""
+        """The note differs from HEAD in the index or the work tree (changed, or in HEAD and missing from the
+        folder), or is untracked, or git has it under another spelling than `rel` (see spelled_otherwise: a rename
+        that was not committed is a difference too, and one `git status` does not report for this path). False
+        for a path that is in neither and collides with nothing: a note that does not exist yet."""
         out = self.run("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=no", "--", rel).stdout
-        return bool(out.strip(b"\0"))
+        return bool(out.strip(b"\0")) or self.spelled_otherwise(rel)
 
-    def has_head(self) -> bool:
-        return self.run("rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0
+    def ignorecase(self) -> bool:
+        """core.ignorecase: whether git itself takes two letter cases of a path for one path. `git init` and
+        `git clone` set it after trying the file system out."""
+        if self._ignorecase is None:
+            proc = self.run("config", "--type=bool", "--get", "core.ignorecase", check=False)
+            if proc.returncode not in (0, 1):  # 1: not set, which git reads as false
+                raise GitError(f"git config failed with exit code {proc.returncode}")
+            self._ignorecase = proc.stdout.strip() == b"true"
+        return self._ignorecase
 
-    def commit(self, rel: str, message: str) -> str:
-        self.run("add", "--", rel)
-        self.run("commit", "-q", "--no-verify", "-m", message, "--", rel)
-        return self.head()
+    def _held(self, commit: str | None = None, index: Mapping[str, str] | None = None) -> set[str]:
+        """Every path of `commit`, or with no commit every path of an index (the work tree's own, or the one
+        `index` names), as git spells it and from the top of the repository.
 
-    def head(self) -> str:
-        return self.run("rev-parse", "HEAD").stdout.decode().strip()
+        The whole list, and compared here: git's own lookups cannot be asked. `git ls-files -- Note.md` and
+        `git ls-tree HEAD -- Note.md` answer nothing for a path held as `note.md`, with core.ignorecase on too
+        (tried with git 2.54 on APFS), and `:(icase)` folds A to Z only. A list of some thousand paths costs a few
+        milliseconds; the index is read in full by every git command anyway."""
+        if commit is not None:
+            out = self.run("ls-tree", "-r", "-z", "--name-only", "--full-tree", commit).stdout
+        else:
+            # ':(top)' is the whole repository whatever folder git runs in. It is the only pathspec of the call
+            # and it is ours, so switching the literal reading off for this call lets no file name through.
+            out = self.run("ls-files", "-z", "--cached", "--full-name", "--", ":(top)",
+                           env={"GIT_LITERAL_PATHSPECS": "0", **(index or {})}).stdout
+        return {p.decode("utf-8", "surrogateescape") for p in out.split(b"\0") if p}
+
+    def _another_spelling(self, path: str, held: set[str]) -> bool:
+        """Whether `held` (paths as git spells them) has `path`, or a folder on the way to it, under a spelling
+        that is not the one `path` has, and that is the same name where this vault lives.
+
+        Folder by folder from the top of the repository, because one renamed folder is enough: `Inbox/a.md` in
+        the vault and `inbox/a.md` in git. At each step the names git holds in that folder are sorted in three:
+
+            the name itself       equal once both are composed (NFC). On macOS git stores the composed form of a
+                                  name whatever form the folder has, and the two are the same name to every part
+                                  of this writer: never refused. Two such names held side by side are refused:
+                                  one of them is not the note
+            a name that differs   in letter case only (_caseless): another spelling when git says that it folds
+                                  letter case (core.ignorecase, which it sets after trying the file system out),
+                                  or when the file system says so itself, because both names open the same file.
+                                  The first covers a note that is not in the folder, where nothing can be opened;
+                                  the second a repository whose setting does not match its file system
+            every other name      another note or folder
+
+        Where neither git nor the file system folds letter case, `Note.md` next to `note.md` are two notes and
+        nothing is refused."""
+        ours = path.split("/")
+        top = os.path.join(str(self.vault), *[".."] * self.prefix().count("/"))
+        level: list[str] | set[str] = held
+        for depth, name in enumerate(ours):
+            below: dict[str, list[str]] = {}
+            for held_path in level:
+                head, slash, rest = held_path.partition("/")
+                inside = below.setdefault(head, [])
+                if slash:
+                    inside.append(rest)
+            composed, caseless = unicodedata.normalize("NFC", name), _caseless(name)
+            same = [n for n in below if unicodedata.normalize("NFC", n) == composed]
+            if len(same) > 1:
+                return True
+            folder = os.path.join(top, *ours[:depth])
+            for other in below:
+                if other not in same and _caseless(other) == caseless:
+                    if self.ignorecase() or _one_file(folder, name, other):
+                        return True
+            if not same:
+                return False  # git has nothing under this name: nothing below it to compare
+            level = below[same[0]]
+        return False
+
+    def spelled_otherwise(self, rel: str) -> bool:
+        """Whether git tracks the note `rel`, or a folder on the way to it, under another spelling than this one:
+        in its index or in the commit HEAD is at.
+
+        The plumbing commands of commit() compare paths byte for byte, and so does `git status -- PATH`. On a
+        file system that folds letter case (macOS as shipped) a note committed as `note.md` and renamed to
+        `Note.md` outside git is for git still `note.md`, unchanged: status asked about `Note.md` answered
+        "clean", the path was taken for a new one, and the commit held `note.md` with the old text next to
+        `Note.md` with the block, plus whatever uncommitted edit the renamed note carried. git must know the
+        target under exactly the spelling the writer uses, or not at all."""
+        held = self._held()
+        parent = self.parent()
+        if parent is not None:
+            held |= self._held(parent)
+        return self._another_spelling(self.prefix() + rel, held)
+
+    def parent(self) -> str | None:
+        """The commit HEAD is at now: the one the next commit is built on. None in a repository without a commit."""
+        proc = self.run("rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
+        return self._object_id(proc) if proc.returncode == 0 else None
+
+    def _tracked_mode(self, commit: str, path: str) -> str | None:
+        """The mode the repository path has in `commit` (100644 or 100755), None when the commit has no such path.
+        Anything else there (a folder, a symbolic link, a submodule) is not a note to write over."""
+        # For a path that does not end with '/', ls-tree answers with that one entry or with nothing. The name it
+        # prints is not compared: on macOS git stores and prints the composed spelling of a name whatever
+        # spelling it was asked with.
+        meta, tab, _ = self.run("ls-tree", "-z", "--full-tree", commit, "--", path).stdout.partition(b"\t")
+        if not tab:
+            return None
+        mode = meta.split(b" ")[0].decode("ascii", "replace")
+        if mode not in ("100644", "100755"):
+            raise GitError("the path is not a regular file in the last commit")
+        return mode
+
+    def _ignored(self, rel: str) -> bool:
+        """Whether git's ignore rules match the note's path. `git check-ignore` refuses to run with literal
+        pathspecs switched on, so they are off for this one call and the path starts with './': a name is then
+        never read as pathspec magic (which starts with ':'), and the command matches paths, not patterns."""
+        proc = self.run("check-ignore", "-q", "--", f"./{rel}", check=False, env={"GIT_LITERAL_PATHSPECS": "0"})
+        if proc.returncode not in (0, 1):
+            raise GitError(f"git check-ignore failed with exit code {proc.returncode}")
+        return proc.returncode == 0
+
+    def commit(self, rel: str, data: bytes, message: str, parent: str | None) -> str:
+        """Commit `data` as the note `rel`, alone, on top of `parent` (None: the repository's first commit), and
+        return the id of the new commit. Raises GitError (or what subprocess raises) when no commit was made.
+
+        The commit is built from `data` with plumbing commands, never from the work tree. `git add` followed by
+        `git commit -- PATH` takes whatever the note's file holds at that instant: an editor that saved the note
+        between the writer's rename and the commit had its text committed under the proposal's name, without
+        anyone having approved it. And a commit made that way lands on whatever HEAD is by then. So:
+
+            hash-object -w --path   the blob of exactly these bytes. --path makes the clean filters and line-end
+                                    rules configured for the note apply, as `git add` would apply them (the
+                                    vault's git configuration is trusted, see the docs); it is the path inside
+                                    the vault, because git runs there and resolves it like any path it is given
+            read-tree, update-index --cacheinfo, write-tree
+                                    the tree of `parent` with this one path replaced, made in an index of its own
+                                    in a folder only this user can read, removed afterwards. The work tree's index
+                                    is not read and not written: nothing a person has staged can slip in
+            commit-tree             the commit, with the writer's name as author and committer
+            update-ref HEAD new parent
+                                    moves the branch only if it is still at `parent` (or, for a first commit,
+                                    only if it still does not exist). If another git command moved it since the
+                                    writer read it, nothing is committed: the objects written stay unreferenced
+
+        Only then is the work tree's index brought in step for this one path, so that `git status` is clean when
+        the file still holds `data` and shows a later edit as what it is, a change that is not committed. A failure
+        of this last step leaves the commit made and is reported in the log, not raised.
+
+        The mode in the tree is the one the path has in `parent`, 100644 for a new note. A new note at a path that
+        git ignores is refused, as `git add` refused it: the owner keeps that path out of the history.
+
+        Refused as well, before any commit object exists: a path that the tree about to be committed, or the
+        work tree's index, holds under another spelling (_another_spelling). Vault.apply has asked already
+        (dirty), but this method is also called from recovery, time passes between the question and the commit,
+        and `update-index --cacheinfo` adds `Note.md` next to `note.md` without a word."""
+        path = self.prefix() + rel
+        mode = self._tracked_mode(parent, path) if parent is not None else None
+        if mode is None and self._ignored(rel):
+            raise GitError("the note's path is ignored by git")
+        mode = mode or "100644"
+        blob = self._object_id(self.run("hash-object", "-w", f"--path={rel}", "--stdin", stdin=data))
+        with tempfile.TemporaryDirectory(prefix="memory-gate-index-") as private:  # created with mode 0700
+            index = {"GIT_INDEX_FILE": os.path.join(private, "index")}
+            if parent is not None:
+                self.run("read-tree", parent, env=index)
+            self.run("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", env=index)
+            # The private index is now `parent` plus this one path: looked at as it came out, so that a second
+            # spelling is seen whichever of git's own conversions of the argument produced it.
+            if self._another_spelling(path, self._held(index=index)) or self._another_spelling(path, self._held()):
+                raise GitError("git holds the note's path under another spelling")
+            tree = self._object_id(self.run("write-tree", env=index))
+        new = self._object_id(self.run("commit-tree", tree, *(["-p", parent] if parent is not None else []),
+                                       "--no-gpg-sign", "-m", message))
+        try:
+            # An empty old value means "the reference must not exist": the form for a branch without a commit.
+            self.run("update-ref", "-m", message, "HEAD", new, parent or "")
+        except (GitError, OSError, subprocess.SubprocessError):
+            # A refusal moved nothing. A git that was killed or timed out may have moved the branch first: look,
+            # because a commit that exists must not be answered by putting the old text back.
+            if self.parent() != new:
+                raise
+        self._index_in_step(mode, blob, path)
+        return new
+
+    @staticmethod
+    def _object_id(proc: subprocess.CompletedProcess) -> str:
+        out = proc.stdout.decode("ascii", "replace").strip()
+        if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", out) is None:
+            raise GitError("git did not answer with an object id")
+        return out
+
+    def _index_in_step(self, mode: str, blob: str, path: str) -> None:
+        """After a commit: the work tree's index holds, for this one path, what was committed. Another git command
+        (an editor's `git status` in the background) may hold the index for a moment, hence the few tries."""
+        for attempt in range(INDEX_ATTEMPTS):
+            if attempt:
+                time.sleep(INDEX_RETRY_SECONDS)
+            try:
+                self.run("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}")
+                return
+            except (GitError, OSError, subprocess.SubprocessError):
+                continue
+        # The commit exists and its id is recorded: this is not a failure of the item. What is left is an index
+        # that still holds the note as it was, which git shows as a staged change undoing the block.
+        log.error("a note was committed, but git's index could not be updated for it (is another git command "
+                  "running in the vault?): `git status` shows the note as changed, and the next writer run "
+                  "refuses to start, until `git reset -q -- <the note>` is run in the vault")
 
     def last_commit_of(self, rel: str) -> str | None:
         out = self.run("log", "-1", "--format=%H", "--", rel, check=False).stdout.decode().strip()
         return out or None
 
-    def head_bytes(self, rel: str) -> bytes | None:
-        """The note as of the last commit, or None when it is not in it (a new note, or a repository without one)."""
-        proc = self.run("show", f"HEAD:./{rel}", check=False)
+    def committed_bytes(self, commit: str | None, rel: str) -> bytes | None:
+        """The note as `commit` has it, or None when it is not in it (a new note, or a repository without one)."""
+        if commit is None:
+            return None
+        proc = self.run("show", f"{commit}:./{rel}", check=False)
         return proc.stdout if proc.returncode == 0 else None
 
     def commit_that_added(self, rel: str, text: str) -> str | None:
@@ -558,12 +868,6 @@ class Git:
         commit that wrote the block."""
         out = self.run("log", "-1", "--format=%H", f"-S{text}", "--", rel, check=False).stdout.decode().strip()
         return out or None
-
-    def unstage(self, rel: str) -> None:
-        if self.has_head():
-            self.run("reset", "-q", "--", rel, check=False)
-        else:
-            self.run("rm", "--cached", "-q", "--ignore-unmatch", "--", rel, check=False)
 
 
 def commit_message(item: Item) -> str:
@@ -628,12 +932,21 @@ class Vault:
         if data is None:
             return False
         try:
-            found = find_block(data.decode("utf-8"), item.proposal_id, item.body)
+            found = find_block(data.decode("utf-8"), item.proposal_id, item.body, item.consumer)
         except UnicodeDecodeError:
             return False
         if found is False:
             raise Refused("block_altered")
         return found is True
+
+    def _uncommitted(self, loc: Location) -> bool:
+        """With git: the target differs from the last commit in any way. A note that is in the commit and not in
+        the folder (deleted, or its folder moved away) differs too: written as a new note it would be committed
+        as "every line deleted, the block added". So does a note, or a folder on the way to it, that git has
+        under another letter case than the folder (renamed outside git on a file system that folds case): its
+        block would be committed as a second path next to the old one. A path that is in neither, under any
+        spelling, is a new note, and not a difference."""
+        return self.git is not None and self.git.dirty(loc.rel)
 
     def plan(self, item: Item) -> Plan:
         """Dry run: what apply() would do, without creating, writing or committing anything."""
@@ -646,12 +959,14 @@ class Vault:
                 if self._already(item, data):
                     return Plan("already_present")
                 self._check(item, loc, data)
-                if self.git and data is not None and self.git.dirty(loc.rel):
+                if self._uncommitted(loc):
                     raise Refused("target_uncommitted")
             finally:
                 loc.close()
         except Refused as exc:
             return Plan("fail", exc.reason)
+        except _Changed:  # another file under the note's name since the lookup: a run would look it up again
+            return Plan("fail", Refused("stale_base").reason)
         except OSError as exc:
             return Plan("fail", Refused("io_error", errno.errorcode.get(exc.errno or 0, type(exc).__name__)).reason)
         except (GitError, subprocess.SubprocessError):
@@ -667,12 +982,24 @@ class Vault:
         for attempt in range(ATTEMPTS):
             loc = locate(self.root_fd, item.target_path)
             try:
-                log.debug("proposal %d: target %s", item.proposal_id, loc.rel)
-                data = read_note(loc)
+                log.debug("proposal %d: target %s", item.proposal_id, _shown(loc.rel))
+                # Read before the note and before every check: the commit is built on this one, and is not made
+                # if the branch has moved by then, so it lands on the state the checks below saw or not at all.
+                parent = self.git.parent() if self.git is not None else None
+                try:
+                    data = read_note(loc)
+                except _Changed:
+                    # Another file under the note's name since the lookup. Nothing was checked yet, so the target
+                    # is simply looked up again, base_hash or not.
+                    if attempt == ATTEMPTS - 1:
+                        raise Refused("stale_base") from None
+                    log.debug("proposal %d: the note was replaced after it was found; looking again",
+                              item.proposal_id)
+                    continue
                 if self._already(item, data):
-                    return Applied(ref=self._ref_for_existing(item, loc, data), already=True)
+                    return Applied(ref=self._ref_for_existing(item, loc, data, parent, still_claimed), already=True)
                 text = self._check(item, loc, data)
-                if self.git and data is not None and self.git.dirty(loc.rel):
+                if self._uncommitted(loc):
                     raise Refused("target_uncommitted")
                 new = append_block(text, render_block(item.proposal_id, item.body, item.consumer, now))
                 if not still_claimed():
@@ -689,8 +1016,9 @@ class Vault:
                     if self.git is None:
                         return Applied(ref=f"sha256:{sha256_hex(new_bytes)}")
                     try:
-                        return Applied(ref=self.git.commit(loc.rel, commit_message(item)))
+                        return Applied(ref=self.git.commit(loc.rel, new_bytes, commit_message(item), parent))
                     except (GitError, OSError, subprocess.SubprocessError):
+                        # No commit was made (Git.commit raises only then): the note goes back to what it was.
                         self._restore(loc, data, new_bytes, created)
                         raise Refused("git_failed") from None
                 finally:
@@ -699,7 +1027,8 @@ class Vault:
                 loc.close()
         raise Refused("stale_base")  # not reached
 
-    def _ref_for_existing(self, item: Item, loc: Location, data: bytes) -> str:
+    def _ref_for_existing(self, item: Item, loc: Location, data: bytes, parent: str | None,
+                          still_claimed: Callable[[], bool]) -> str:
         """written_ref for a block that is already in the note (crash recovery)."""
         if self.git is None:
             return f"sha256:{sha256_hex(data)}"
@@ -707,19 +1036,23 @@ class Vault:
             # The write happened and its commit did not. Committed here only when the block is all that separates
             # the note from its last commit: anything else in the difference is someone's uncommitted edit, which
             # is not this proposal's to commit under its name.
-            committed = self.git.head_bytes(loc.rel)
+            committed = self.git.committed_bytes(parent, loc.rel)
             try:
                 text = data.decode("utf-8")
                 before = "" if committed is None else committed.decode("utf-8")
             except UnicodeDecodeError:
                 raise Refused("target_uncommitted") from None
             added = text[len(before):].lstrip("\n") if text.startswith(before) else ""
-            if not is_block(added, item.proposal_id, item.body):
+            if not is_block(added, item.proposal_id, item.body, item.consumer):
                 raise Refused("target_uncommitted")
+            # A commit is a change made under the item's name, like a write: not without the claim. An item whose
+            # claim was released while this writer was away is someone else's to finish, or nobody's.
+            if not still_claimed():
+                raise _Lost()
             try:
-                return self.git.commit(loc.rel, commit_message(item))
+                # The bytes that were just compared, not the file: what it holds a moment later was not.
+                return self.git.commit(loc.rel, data, commit_message(item), parent)
             except (GitError, OSError, subprocess.SubprocessError):
-                self.git.unstage(loc.rel)
                 raise Refused("git_failed") from None
         # The block may sit in the middle of the note by now, under later commits: its own commit is the one that
         # brought its marker in, not the note's latest.
@@ -776,7 +1109,13 @@ class Vault:
         _close_folders. On failure they are removed and closed here."""
         created = self._make_folders(loc) if loc.missing else []
         try:
-            mode = (_folder_mode(loc.dir_fd) & 0o666) | 0o600 if old is None else stat.S_IMODE(loc.stat.st_mode)
+            if old is None:
+                mode = (_folder_mode(loc.dir_fd) & 0o666) | 0o600
+            else:
+                # The nine permission bits of the file that was read (loc.stat is its fstat, see read_note), and
+                # none of the special ones: a note is a regular file of text, and a set-user-ID or set-group-ID
+                # bit that someone put on it is not carried over to a file with other content.
+                mode = stat.S_IMODE(loc.stat.st_mode) & 0o777
             tmp: str | None = f".mg-{secrets.token_hex(6)}.tmp"  # hidden: the sync never copies it
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=loc.dir_fd)
             try:
@@ -785,7 +1124,9 @@ class Vault:
                     fh.flush()
                     os.fchmod(fh.fileno(), mode)
                     os.fsync(fh.fileno())
-                # Re-read right before the rename: someone may have edited the note since we read it.
+                    written = os.fstat(fh.fileno())
+                # Re-read right before the rename: someone may have edited the note since we read it, or put
+                # another file under its name (read_note raises _Changed for that).
                 if old is None:
                     if _lstat(loc.name, loc.dir_fd) is not None:
                         raise _Changed()
@@ -795,6 +1136,7 @@ class Vault:
                         raise _Changed()
                     os.rename(tmp, loc.name, src_dir_fd=loc.dir_fd, dst_dir_fd=loc.dir_fd)
                     tmp = None
+                loc.stat = written  # the note is this file from now on
             finally:
                 if tmp is not None:
                     try:
@@ -824,23 +1166,22 @@ class Vault:
             os.rename(tmp, loc.name, src_dir_fd=loc.dir_fd, dst_dir_fd=loc.dir_fd)
 
     def _restore(self, loc: Location, old: bytes | None, new: bytes, created: list[tuple[int, str]]) -> None:
-        """Undo a write whose commit failed, but only if the note still holds what we wrote; then unstage it."""
+        """Undo a write whose commit was not made, but only if the note is still the file we wrote, holding what
+        we wrote. Nothing was staged for the commit (see Git.commit), so there is nothing to unstage."""
         try:
-            if read_note(loc) != new:
+            try:
+                ours = read_note(loc) == new
+            except _Changed:  # another file under the note's name by now
+                ours = False
+            if not ours:
                 log.warning("the note changed after a failed commit: left as it is")
             elif old is None:
                 os.unlink(loc.name, dir_fd=loc.dir_fd)
                 _remove_folders(created)
             else:
-                loc.stat = os.stat(loc.name, dir_fd=loc.dir_fd, follow_symlinks=False)
                 _close_folders(self._write(loc, new, old))
         except (OSError, Refused, _Changed) as exc:
             log.error("could not restore a note after a failed commit (%s)", type(exc).__name__)
-        if self.git is not None:
-            try:
-                self.git.unstage(loc.rel)
-            except (GitError, OSError, subprocess.SubprocessError):
-                log.error("could not unstage a note after a failed commit")
 
 
 def _chmod_folder(fd: int, mode: int, special: int) -> None:
@@ -874,7 +1215,8 @@ def _close_folders(created: list[tuple[int, str]]) -> None:
 
 
 class _Lost(Exception):
-    """The claim is no longer ours (released as stale or taken over) before the vault was touched."""
+    """The claim is no longer ours (released as stale or taken over): asked right before the write, and before a
+    commit made for a block found in place. This run did not touch the vault."""
 
 
 # ------------------------------------------------------------------------------------------------- the run

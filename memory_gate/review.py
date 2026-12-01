@@ -22,6 +22,17 @@ for the terminal (memory_gate.terminal): escape sequences, control characters an
 escapes such as \\x1b or \\u202e, so a proposal cannot hide or rewrite part of itself on screen. The text of a
 proposal is shown with every line prefixed by '| ', so it cannot imitate the lines around it.
 
+No line of `list`, `show` and `unwritten` is left to the terminal to wrap, the tool's own lines included: `show`
+cuts fields and text into rows that carry a mark of their own, `list` and `unwritten` cut every row of their
+tables at the terminal's width (a cut row ends with '...'), all measured in terminal columns, not characters. The
+width is the terminal's, at most 200 columns, 80 when the output is not a terminal (the COLUMNS environment
+variable, when set, is taken instead: a script that reads the tables can ask for wider ones with it). On a
+terminal narrower than 40 columns the three commands refuse to print (exit code 1): there is no room to do this.
+
+When the output stream is not UTF-8 (a Latin-1 or C locale), everything that comes from a proposal is shown in
+ASCII: each character outside it as an escape such as \\u00e9, made before the rows are measured. Left to the
+stream, the escapes would be made after, and a measured row would grow past the right margin.
+
 Exit codes: 0 done; 1 refused by the database (stale revision, transition not allowed, not found); 2 configuration
 refused (DSN missing, superuser, role not in mg_approver, cannot connect).
 """
@@ -29,6 +40,7 @@ refused (DSN missing, superuser, role not in mg_approver, cannot connect).
 from __future__ import annotations
 
 import argparse
+import codecs
 import io
 import logging
 import os
@@ -43,7 +55,18 @@ import psycopg2
 import psycopg2.extras
 
 from .roles import RoleRefused, connect, db_error, vet_role
-from .terminal import first_line, hidden_count, neutralise, rtl_count, wrap
+from .terminal import (
+    ascii_escaped,
+    columns,
+    cut,
+    first_line,
+    hidden_count,
+    neutralise,
+    pad,
+    rtl_count,
+    set_ascii_only,
+    wrap,
+)
 from .writer import MARKER, contains_marker, inspect
 
 log = logging.getLogger("memory_gate.review")
@@ -51,6 +74,8 @@ log = logging.getLogger("memory_gate.review")
 EXIT_OK, EXIT_REFUSED, EXIT_CONFIG = 0, 1, 2
 TARGET_WIDTH = 48
 LINE_WIDTH = 60
+MIN_COLUMNS, MAX_COLUMNS = 40, 200  # the terminal widths `list`, `show` and `unwritten` print for
+MIN_CELL = 10  # how narrow a cell of free text may become before a table row is cut at the margin instead
 
 
 class ReviewConfigError(RuntimeError):
@@ -68,22 +93,65 @@ def _when(value: Any) -> str:
 
 
 def _cell(value: Any, width: int | None = None) -> str:
+    """A value on one line, neutralised, and cut to `width` terminal columns when a width is given."""
     text = neutralise("-" if value is None else str(value), single_line=True)
-    if width is not None and len(text) > width:
-        text = text[: width - 3] + "..."
-    return text
+    return text if width is None else cut(text, width)
 
 
-def _table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> list[str]:
-    widths = [max([len(h)] + [len(r[i]) for r in rows]) for i, h in enumerate(headers)]
-    fmt = lambda cells: "  ".join(c.ljust(w) for c, w in zip(cells, widths)).rstrip()  # noqa: E731
+def _is_utf8(encoding: Any) -> bool:
+    """Whether an output stream of this encoding writes every character as it is. A stream without an encoding
+    (a text buffer in memory) takes the characters themselves: nothing is replaced there either."""
+    if encoding is None:
+        return True
+    try:
+        return codecs.lookup(encoding).name == "utf-8"
+    except (LookupError, TypeError):
+        return False
+
+
+def _terminal_width() -> int | None:
+    """The width to print for, in columns: the terminal's, at most MAX_COLUMNS, 80 when the output is not a
+    terminal. None when the terminal is narrower than MIN_COLUMNS: rows cut for a wider one would be wrapped by
+    it, and what a consumer wrote would start rows at the left margin."""
+    reported = shutil.get_terminal_size((80, 24)).columns
+    return None if reported < MIN_COLUMNS else min(reported, MAX_COLUMNS)
+
+
+def _table(headers: Sequence[str], rows: Sequence[Sequence[str]], width: int,
+           flexible: Sequence[int] = ()) -> list[str]:
+    """The rows of a table, none wider than `width` terminal columns.
+
+    Cells are measured and padded in terminal columns: padded by characters, a cell of fullwidth letters pushed
+    the rest of its row to the right, and a row longer than the terminal is wrapped by it, so that a cell a
+    consumer wrote (a target path padded with spaces, then 'approve with: ...' as the first line) started a
+    terminal row at the left margin, where it read as a line of this tool.
+
+    When the table is wider than the terminal, the `flexible` columns (the ones that hold free text) give way
+    first, the widest one column at a time, down to MIN_CELL. If that is not enough the row is cut at the margin.
+    A cell or a row that was cut ends with '...'."""
+    widths = [max([columns(h)] + [columns(r[i]) for r in rows]) for i, h in enumerate(headers)]
+    excess = sum(widths) + 2 * (len(widths) - 1) - width
+    while excess > 0 and flexible:
+        widest = max(flexible, key=lambda i: widths[i])
+        if widths[widest] <= MIN_CELL:
+            break
+        widths[widest] -= 1
+        excess -= 1
+    fmt = lambda cells: cut("  ".join(pad(cut(c, w), w) for c, w in zip(cells, widths)).rstrip(), width)  # noqa: E731
     return [fmt(headers)] + [fmt(r) for r in rows]
 
 
 class Reviewer:
-    def __init__(self, cur: Any, out: Callable[[str], None] = print) -> None:
+    def __init__(self, cur: Any, out: Callable[[str], None] = print, ascii_only: bool = False) -> None:
         self.cur = cur
         self.out = out
+        self.ascii_only = ascii_only  # the output stream is not UTF-8 (see main): said once in `show`
+
+    def _say(self, text: str, width: int) -> None:
+        """A line of the tool's own, cut by the tool into rows that fit the terminal, like everything else: a line
+        of the tool that the terminal wraps makes the rows after it harder to trust."""
+        for row in wrap(text, width):
+            self.out(row)
 
     # -- reads
 
@@ -105,23 +173,37 @@ class Reviewer:
             return f"approved/{row['execution']}", row["revision"]
         return None
 
+    def _width(self) -> int | None:
+        """The width to print for, or None after saying why nothing is printed."""
+        width = _terminal_width()
+        if width is None:
+            # One line on purpose: it is all the command prints, and nobody knows how to cut for this terminal.
+            self.out(f"this terminal is narrower than {MIN_COLUMNS} columns: nothing is shown, because the rows "
+                     "of a proposal could not be kept apart in so little room. Make the window wider and run the "
+                     "command again")
+        return width
+
     def list(self) -> int:
+        width = self._width()
+        if width is None:
+            return EXIT_REFUSED
         self.cur.execute(
             "SELECT proposal_id, revision, created_at, consumer, target_path, body "
             "FROM mg.approval_queue ORDER BY proposal_id"
         )
         rows = self.cur.fetchall()
         if not rows:
-            self.out("no pending proposals")
+            self._say("no pending proposals", width)
             return EXIT_OK
         table = [
             [str(r["proposal_id"]), str(r["revision"]), _when(r["created_at"]), _cell(r["consumer"], 24),
              _cell(r["target_path"], TARGET_WIDTH), str(len(r["body"])), first_line(r["body"], LINE_WIDTH)]
             for r in rows
         ]
-        for line in _table(["ID", "REV", "CREATED (UTC)", "CONSUMER", "TARGET", "LENGTH", "FIRST LINE"], table):
+        headers = ["ID", "REV", "CREATED (UTC)", "CONSUMER", "TARGET", "LENGTH", "FIRST LINE"]
+        for line in _table(headers, table, width, flexible=(3, 4, 6)):
             self.out(line)
-        self.out(f"{len(rows)} pending; read one with: show ID, then approve/reject ID --revision REV")
+        self._say(f"{len(rows)} pending; read one with: show ID, then approve/reject ID --revision REV", width)
         return EXIT_OK
 
     def _row(self, label: str, value: str, width: int) -> None:
@@ -133,13 +215,16 @@ class Reviewer:
             self.out(f"{'':<12}~ {rest}")
 
     def show(self, pid: int, vault: Path | None = None) -> int:
+        width = self._width()
+        if width is None:
+            return EXIT_REFUSED
         row = self._pending(pid)
         state = "pending"
         if row is None:
             row = self._unwritten(pid)
             if row is None:
-                self.out(f"proposal {pid} is not pending and not waiting to be written (unknown, rejected or "
-                         "already written)")
+                self._say(f"proposal {pid} is not pending and not waiting to be written (unknown, rejected or "
+                          "already written)", width)
                 return EXIT_REFUSED
             state = f"approved/{row['execution']}"
         body = row["body"]
@@ -150,8 +235,14 @@ class Reviewer:
             ("created", _when(row.get("created_at")) + " UTC" if row.get("created_at") else None),
             ("consumer", _cell(row["consumer"])),
             ("target_path", _cell(row["target_path"])),
+            # With right-to-left letters in it, a terminal may draw the segments of a path in another order than
+            # they are stored ('Projects/<Hebrew>/2026.md'). The row below repeats it without a single letter the
+            # terminal could reorder: that one is read left to right as it is stored.
+            ("escaped", ascii_escaped(row["target_path"]) if rtl_count(row["target_path"]) else None),
             # Free text from the consumer, shown with who says it: "source: the writer" proves nothing.
             ("source", f"(stated by the consumer) {_cell(row['source'])}" if row.get("source") else None),
+            ("escaped", (f"(stated by the consumer) {ascii_escaped(row['source'])}"
+                         if rtl_count(row.get("source")) else None)),
             ("base_hash", _cell(row["base_hash"]) if "base_hash" in row else None),
             ("decided_by", _cell(row["decided_by"]) if "decided_by" in row else None),
             ("claimed_by", _cell(row["claimed_by"]) if row.get("claimed_by") else None),
@@ -162,7 +253,6 @@ class Reviewer:
         # Every field is cut by this tool, like the text below: `source` and `target_path` come from the consumer,
         # and one of them padded with spaces up to the terminal's width would otherwise put what follows at the
         # left margin, where it reads as a line of this tool (another field, or an "approve with:" line).
-        width = min(max(shutil.get_terminal_size((80, 24)).columns, 40), 200)
         for label, value in fields:
             if value is not None:
                 self._row(label, value, width)
@@ -173,6 +263,11 @@ class Reviewer:
                 + ("" if reads is False else " (its role no longer exists)")
                 + ": once approved, the outcome tells it that the note exists"
                 + (", and whether the base_hash it sent matches the note" if row.get("base_hash") else "")), width)
+        elif "target_scope" in row and scope is None:
+            # Not a warning, and not nothing either: without this row, silence read as "no reserved scope here".
+            self._row("note", (
+                "the database has no note at this path (a new note, or one not copied yet): the scope it will get "
+                "is decided by the sync's rules for this path, which this tool does not know"), width)
         hidden = hidden_count(body)
         if hidden:
             self._row("warning", (
@@ -181,11 +276,14 @@ class Reviewer:
         if contains_marker(body):
             self._row("warning", (f"the text contains the reserved marker '{MARKER}' or the heading of a writer's "
                                   "block: the writer will refuse it"), width)
-        rtl = rtl_count(body) + rtl_count(row.get("target_path")) + rtl_count(row.get("source"))
+        rtl_fields = rtl_count(row.get("target_path")) + rtl_count(row.get("source"))
+        rtl = rtl_count(body) + rtl_fields
         if rtl:
             self._row("warning", (
-                f"{rtl} right-to-left letter(s) (Hebrew, Arabic ...): a terminal may show the digits and "
-                "punctuation next to them in another order than they are stored"), width)
+                f"{rtl} right-to-left character(s) (Hebrew or Arabic letters, Arabic-Indic digits): a terminal "
+                "may show the digits and punctuation next to them in another order than they are stored"
+                + ("; the rows labelled 'escaped' repeat the path or the source in the order it is stored, every "
+                   "character outside ASCII as an escape" if rtl_fields else "")), width)
         if "<!--" in body or "-->" in body:
             self._row("warning", ("the text contains an HTML comment: it is hidden when the note is rendered, and "
                                   "an assistant reading the note still sees it"), width)
@@ -194,20 +292,29 @@ class Reviewer:
         else:
             self._row("note", ("the note itself is not shown and not compared: add --vault DIR to see whether it "
                                "exists and whether base_hash matches it"), width)
+        if self.ascii_only:
+            self._row("note", ("the output is not UTF-8: every character outside ASCII is shown as an escape such "
+                               "as \\u00e9, in the fields above and in the text below"), width)
+        self._row("note", ("below, every line of the text starts with '| '; a long line continues on rows that "
+                           "start with '|~'"), width)
         # Every row printed here carries a prefix. A line longer than the terminal is cut by this tool, not left
         # to the terminal to wrap: its further rows would start at the margin and could imitate the lines around
         # the text (a body padded with spaces up to the width, then "----- end of text -----").
-        width -= 3
-        self.out("----- text (each line starts with '| '; a long line continues on rows starting with '|~') -----")
+        # The two lines around the text are short on purpose (they fit the narrowest terminal this tool prints
+        # for, so each is one row and can be looked for as it is), and the explanation that used to stand in the
+        # first one, 95 columns of it, is the note above.
+        self._say("----- text -----", width)
         for line in neutralise(body).split("\n"):
-            first, *more = wrap(line, width)
+            first, *more = wrap(line, width - 3)
             self.out(f"| {first}")
             for rest in more:
                 self.out(f"|~ {rest}")
-        self.out("----- end of text -----")
+        self._say("----- end of text -----", width)
         if state == "pending":
-            self.out(f"approve with: approve {pid} --revision {row['revision']}   "
-                     f"(or: reject {pid} --revision {row['revision']})")
+            # One command on each line, under a label like the fields: with the two on one line (66 columns and
+            # more) the terminal cut it wherever its margin was.
+            self._row("approve with", f"approve {pid} --revision {row['revision']}", width)
+            self._row("reject with", f"reject {pid} --revision {row['revision']}", width)
         return EXIT_OK
 
     @staticmethod
@@ -219,7 +326,9 @@ class Reviewer:
         if not found.exists:
             if base:
                 return "the note does not exist but base_hash is set: the writer will fail it (target_missing)"
-            return "the note does not exist: the writer will create it"
+            # This command looks at the folder and knows nothing of git, which the writer does ask.
+            return ("the note does not exist: the writer will create it, unless git still has it in the last "
+                    "commit (deleted from the folder and not committed): then it fails (target_uncommitted)")
         if base is None and "base_hash" in row:
             return "the note exists; no base_hash, so the text is appended without checking the note's content"
         if base is None:
@@ -229,13 +338,16 @@ class Reviewer:
         return "the note exists and its sha256 does NOT match base_hash: the writer will fail it (stale_base)"
 
     def unwritten(self) -> int:
+        width = self._width()
+        if width is None:
+            return EXIT_REFUSED
         self.cur.execute(
             "SELECT proposal_id, revision, execution, decided_by, claimed_by, claimed_at, failure_reason, consumer, "
             "target_path FROM mg.approved_unwritten ORDER BY proposal_id"
         )
         rows = self.cur.fetchall()
         if not rows:
-            self.out("nothing approved is waiting to be written")
+            self._say("nothing approved is waiting to be written", width)
             return EXIT_OK
         table = [
             [str(r["proposal_id"]), str(r["revision"]), r["execution"], _cell(r["consumer"], 24),
@@ -244,7 +356,8 @@ class Reviewer:
              _cell(r["failure_reason"], 80)]
             for r in rows
         ]
-        for line in _table(["ID", "REV", "STATE", "CONSUMER", "TARGET", "CLAIMED BY", "FAILURE"], table):
+        headers = ["ID", "REV", "STATE", "CONSUMER", "TARGET", "CLAIMED BY", "FAILURE"]
+        for line in _table(headers, table, width, flexible=(3, 4, 5, 6)):
             self.out(line)
         return EXIT_OK
 
@@ -338,8 +451,8 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run(args: argparse.Namespace, cur: Any, out: Callable[[str], None] = print) -> int:
-    reviewer = Reviewer(cur, out)
+def run(args: argparse.Namespace, cur: Any, out: Callable[[str], None] = print, ascii_only: bool = False) -> int:
+    reviewer = Reviewer(cur, out, ascii_only)
     if args.command == "list":
         return reviewer.list()
     if args.command == "show":
@@ -361,11 +474,23 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None,
          out: Callable[[str], None] | None = None) -> int:
     args = _parser().parse_args(argv)
     env = os.environ if env is None else env
+    ascii_only = False
     if out is None:
         if isinstance(sys.stdout, io.TextIOWrapper):
             sys.stdout.reconfigure(errors="backslashreplace")
         out = print
+        # A stream that is not UTF-8 replaces what it cannot write with an escape several columns long, after the
+        # rows were measured. So for such a stream everything that comes from a proposal is escaped to ASCII
+        # first (terminal.set_ascii_only): the backslashreplace above then has nothing left to replace.
+        ascii_only = not _is_utf8(getattr(sys.stdout, "encoding", None))
+    before = set_ascii_only(ascii_only)
+    try:
+        return _main(args, env, out, ascii_only)
+    finally:
+        set_ascii_only(before)
 
+
+def _main(args: argparse.Namespace, env: Mapping[str, str], out: Callable[[str], None], ascii_only: bool) -> int:
     level = env.get("MG_LOG_LEVEL", "WARNING").strip().upper() or "WARNING"
     if level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
         print("memory-gate-review: MG_LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR or CRITICAL", file=sys.stderr)
@@ -389,7 +514,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None,
         with conn.cursor() as plain:
             vet_role(plain, "mg_approver", "MG_APPROVER_DSN")
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            return run(args, cur, out)
+            return run(args, cur, out, ascii_only)
     except RoleRefused as exc:
         log.error("refused: %s", exc)
         return EXIT_CONFIG

@@ -233,6 +233,28 @@ def test_texts_close_to_the_marker_are_not_reported(vault, text):
     assert run(vault).findings == []
 
 
+@pytest.mark.parametrize("spelling", [
+    "memory-gate:proposaI=7", "memory-gate:proposa1=7", "memory-gate:proposa|=7", "memory-gate:proposa\u0131=7",
+    "MEMORY-GATE:PROPOSA1=7", "<!-- memory-gate:proposaI=7 -->",
+])
+def test_an_upright_stroke_in_place_of_the_last_letter_is_a_look_alike(vault, spelling):
+    """A capital "I", a digit one, a bar and a dotless i are drawn like the "l" of "proposal" in many fonts. The
+    check on proposals reads them as that letter (memory_gate.validation.contains_marker); the linter, which looks
+    at what is already in the vault, did not."""
+    from memory_gate.validation import contains_marker
+
+    assert contains_marker(spelling) and lint.lookalike_markers(spelling) == 1
+    write(vault, "People/bob.md", note("person", "Bob", f"Before.\n{spelling}\nAfter.\n"))
+    assert "MG005" in checks(run(vault))
+
+
+def test_the_marker_itself_and_words_with_those_strokes_are_no_look_alikes():
+    for text in ("<!-- memory-gate:proposal=7 -->", "memory-gate: proposals 1 | 2 | 3, I = 1", "proposal=I",
+                 "In memory-gate the proposaIs are numbered"):
+        assert lint.lookalike_markers(text) == 0, text
+    assert lint.lookalike_markers("<!-- memory-gate:proposal=7 -->\nmemory-gate:proposa1=8\n") == 1
+
+
 # --------------------------------------------------------------------------------------------- reserved areas
 
 SECRET_NAMES = ("zebra-takeover-plan", "QUOKKA", "okapi-salary", "narwhal")

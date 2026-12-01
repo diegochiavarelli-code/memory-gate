@@ -396,6 +396,247 @@ def test_a_retry_at_the_cap_boundary_gets_its_proposal_not_the_cap(db):
     assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 3
 
 
+# ------------------------------------------------------ the daily cap and the isolation level of the caller
+
+NOT_THIS_WAY = "0A000"  # feature_not_supported
+
+
+def _session(db, who="proposer"):
+    """A connection of its own for `who`, so that a transaction can be left open on it."""
+    role, password = db.cluster.logins[who]
+    return psycopg2.connect(**{**db.cluster.admin_params, "dbname": db.name, "user": role, "password": password})
+
+
+@pytest.mark.parametrize("level", ["REPEATABLE READ", "SERIALIZABLE"])
+def test_the_daily_cap_holds_against_a_session_whose_snapshot_is_older_than_the_other_proposals(db, raises_pg, level):
+    """The guard counts the consumer's proposals after taking its lock. In read committed that count sees what was
+    committed before the lock was granted; in a transaction that keeps one snapshot it sees the rows of the
+    moment the transaction first looked, and a session that looked before the cap was filled went past it."""
+    db.run("admin", "UPDATE mg.settings SET value = '2' WHERE key = 'daily_proposal_cap'")
+    stale = _session(db)
+    try:
+        stale.set_session(isolation_level=level, autocommit=False)
+        with stale.cursor() as cur:
+            cur.execute("SELECT count(*) FROM mg.my_proposals()")  # the snapshot is taken here: no proposal yet
+            assert cur.fetchone()[0] == 0
+            # Other sessions of the same consumer fill the cap.
+            first, second = propose(db, "proposer"), propose(db, "proposer")
+            with raises_pg(NOT_THIS_WAY) as info:
+                cur.execute("SELECT mg.propose('one too many', 'Projects/x.md')")
+            assert "read committed" in info.value.diag.message_primary
+            assert level.lower() in info.value.diag.message_primary
+        stale.rollback()
+        assert db.run("admin", "SELECT id FROM mg.proposals ORDER BY id") == [(first,), (second,)]
+        # The same session, the ordinary way: it is refused by the cap like any other, and served under it.
+        stale.set_session(isolation_level="READ COMMITTED", autocommit=False)
+        with stale.cursor() as cur:
+            with raises_pg(CAP_REACHED):
+                cur.execute("SELECT mg.propose('one too many', 'Projects/x.md')")
+            stale.rollback()
+            db.run("admin", "UPDATE mg.settings SET value = '3' WHERE key = 'daily_proposal_cap'")
+            cur.execute("SELECT mg.propose('the third', 'Projects/x.md')")
+            third = cur.fetchone()[0]
+        stale.commit()
+    finally:
+        stale.close()
+    assert db.run("admin", "SELECT id FROM mg.proposals ORDER BY id") == [(first,), (second,), (third,)]
+
+
+@pytest.mark.parametrize("level", ["REPEATABLE READ", "SERIALIZABLE"])
+def test_propose_refuses_such_a_transaction_before_anything_else(db, raises_pg, level):
+    """Also when nothing is at stake yet, and also for the replay of a known key: one answer, not one that depends
+    on what the snapshot happens to hold."""
+    known = propose(db, "proposer", key="k-1")
+    conn = _session(db)
+    try:
+        conn.set_session(isolation_level=level, autocommit=False)
+        with conn.cursor() as cur:
+            for key in (None, "k-1", "k-2"):
+                with raises_pg(NOT_THIS_WAY):
+                    cur.execute("SELECT mg.propose('a line', 'Projects/x.md', NULL, %s)", (key,))
+                conn.rollback()
+    finally:
+        conn.close()
+    assert db.run("admin", "SELECT id FROM mg.proposals") == [(known,)]
+
+
+@pytest.mark.parametrize("level", ["READ COMMITTED", "READ UNCOMMITTED"])
+def test_an_ordinary_read_committed_proposal_still_works(db, level):
+    """Read uncommitted is read committed in PostgreSQL: the count is as fresh, so it is served too."""
+    conn = _session(db)
+    try:
+        conn.set_session(isolation_level=level, autocommit=False)
+        with conn.cursor() as cur:
+            cur.execute("SELECT mg.propose('a line', 'Projects/x.md')")
+            pid = cur.fetchone()[0]
+        conn.commit()
+    finally:
+        conn.close()
+    assert propose(db, "proposer") > pid  # and so does the autocommit call every other test makes
+    assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 2
+
+
+@pytest.mark.parametrize("level", ["REPEATABLE READ", "SERIALIZABLE"])
+def test_the_owners_direct_insert_meets_the_same_refusal_in_the_guard(db, raises_pg, level):
+    """Only the owner can insert without mg.propose; the guard trigger, which does the counting, refuses there."""
+    params = {**db.cluster.admin_params, "dbname": db.name}
+    owner = psycopg2.connect(**params)
+    try:
+        owner.set_session(isolation_level=level, autocommit=False)
+        with owner.cursor() as cur, raises_pg(NOT_THIS_WAY):
+            cur.execute("INSERT INTO mg.proposals (consumer, body, target_path) VALUES ('someone', 'x', 'a.md')")
+        owner.rollback()
+    finally:
+        owner.close()
+    assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 0
+    db.run("admin", "INSERT INTO mg.proposals (consumer, body, target_path) VALUES ('someone', 'x', 'a.md')")
+    assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 1
+
+
+# ------------------------------------------------------- the daily cap and the age of the caller's transaction
+#
+# created_at is now(), the start of the transaction, and the cap counts the rows of the last 24 hours from there. A
+# SQL client that opened read committed transactions on earlier days and kept them open dated its rows then,
+# outside the window of every other session and of each other: the cap times the number of open transactions.
+
+AGE_LIMIT = "> interval '1 minute'"
+PROPOSE, GUARD = "mg.propose(text,text,text,text,text)", "mg.proposals_guard()"
+
+
+def _definition(db, function):
+    return db.one("admin", "SELECT pg_get_functiondef(%s::regprocedure)", (function,))
+
+
+@pytest.fixture
+def short_limit(db):
+    """The two functions as the schema files define them, with one change made in this test database only: the
+    age a transaction may have is one second instead of one minute, so that a test can outlive it without
+    waiting a minute. The comparison, its place and the refusal are the shipped ones; that the shipped limit is
+    one minute is checked on the text of the functions (the test below), not by waiting."""
+    for function, times in ((PROPOSE, 1), (GUARD, 2)):
+        text = _definition(db, function)
+        assert text.count(AGE_LIMIT) == times and text.count("interval '") == times + (function == GUARD), function
+        db.run("admin", text.replace(AGE_LIMIT, "> interval '1 second'"))
+    return 1.3  # seconds: longer than the shortened limit
+
+
+def test_the_limit_of_the_schema_is_one_minute_and_it_is_asked_before_anything_else(db):
+    """In mg.propose right after the isolation level, before the idempotency key is looked up; in the guard at
+    the top, and once more after the wait for the consumer's lock, which is where a transaction can grow old."""
+    propose_text, guard_text = _definition(db, PROPOSE), _definition(db, GUARD)
+    age = "clock_timestamp() - now() " + AGE_LIMIT
+    assert propose_text.count(age) == 1 and guard_text.count(age) == 2
+    assert (propose_text.index("transaction_isolation") < propose_text.index(age)
+            < propose_text.index("p_idempotency_key IS"))
+    lock, count = guard_text.index("pg_advisory_xact_lock"), guard_text.index("count(*)")
+    assert guard_text.index(age) < guard_text.index("mg.category") < lock < guard_text.rindex(age) < count
+    # A call the ordinary way is far from the limit, in the shipped functions.
+    assert propose(db, "proposer") > 0
+
+
+def test_a_transaction_that_has_been_open_for_a_while_cannot_propose(db, raises_pg, short_limit):
+    known = propose(db, "proposer", key="k-1")
+    old = _session(db)
+    try:
+        with old.cursor() as cur:
+            cur.execute("SELECT pg_sleep(%s)", (short_limit,))  # the transaction is open from here
+            for key in (None, "k-1", "k-2"):  # a new proposal, the replay of a known key, a new key: one answer
+                with raises_pg(NOT_THIS_WAY) as info:
+                    cur.execute("SELECT mg.propose('a line', 'Projects/x.md', NULL, %s)", (key,))
+                assert info.value.diag.message_primary == (
+                    "a proposal is made in a transaction of its own: this one has been open for more than one minute")
+                assert "new transaction" in info.value.diag.message_hint
+                old.rollback()
+                cur.execute("SELECT pg_sleep(%s)", (short_limit,))
+            old.rollback()
+            # The same session in a transaction that just started is served.
+            cur.execute("SELECT mg.propose('a line', 'Projects/x.md')")
+            served = cur.fetchone()[0]
+        old.commit()
+    finally:
+        old.close()
+    assert db.run("admin", "SELECT id FROM mg.proposals ORDER BY id") == [(known,), (served,)]
+
+
+def test_the_daily_cap_holds_against_transactions_opened_before_the_others_proposed(db, raises_pg, short_limit):
+    """The case itself: several transactions opened early, then the cap filled by other sessions, then each of
+    the early ones proposes. Each counted from its own start and saw an empty day."""
+    db.run("admin", "UPDATE mg.settings SET value = '2' WHERE key = 'daily_proposal_cap'")
+    early = [_session(db) for _ in range(3)]
+    try:
+        for conn in early:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")  # read committed, open from now on
+        with early[0].cursor() as cur:
+            cur.execute("SELECT pg_sleep(%s)", (short_limit,))
+        first, second = propose(db, "proposer"), propose(db, "proposer")
+        for conn in early:
+            with conn.cursor() as cur, raises_pg(NOT_THIS_WAY):
+                cur.execute("SELECT mg.propose('one too many', 'Projects/x.md')")
+            conn.rollback()
+            with conn.cursor() as cur, raises_pg(CAP_REACHED):  # and in a new transaction the cap answers
+                cur.execute("SELECT mg.propose('one too many', 'Projects/x.md')")
+            conn.rollback()
+    finally:
+        for conn in early:
+            conn.close()
+    assert db.run("admin", "SELECT id FROM mg.proposals ORDER BY id") == [(first,), (second,)]
+
+
+def test_a_transaction_that_grew_old_waiting_for_the_consumers_lock_is_refused_too(db, raises_pg, short_limit):
+    """The check at the start is passed by a transaction that then waits: another session of the same consumer
+    holds the lock the guard takes. When the lock comes, the start of the waiting transaction is as far back as
+    the wait was long, so the guard asks again before it counts."""
+    import threading
+
+    known = propose(db, "proposer", key="k-1")
+    holder, waiter = _session(db), _session(db)
+    outcome: list = []
+
+    def wait_and_propose():
+        try:
+            with waiter.cursor() as cur:
+                cur.execute("SELECT mg.propose('waited', 'Projects/x.md')")
+                outcome.append(cur.fetchone()[0])
+        except psycopg2.Error as exc:
+            outcome.append((exc.pgcode, exc.diag.message_primary))
+
+    try:
+        with holder.cursor() as cur:
+            cur.execute("SELECT mg.propose('again', 'Projects/x.md', NULL, 'k-1')")  # a replay: the lock, no row
+            assert cur.fetchone()[0] == known
+            thread = threading.Thread(target=wait_and_propose)
+            thread.start()
+            cur.execute("SELECT pg_sleep(%s)", (short_limit,))
+            assert thread.is_alive() and outcome == []  # still waiting for the lock
+        holder.commit()
+        thread.join(10)
+        assert not thread.is_alive()
+    finally:
+        holder.close()
+        waiter.close()
+    assert outcome == [(NOT_THIS_WAY, "a proposal is made in a transaction of its own: this one has been open for "
+                                      "more than one minute")]
+    assert db.run("admin", "SELECT id FROM mg.proposals") == [(known,)]
+
+
+def test_the_owners_direct_insert_in_an_old_transaction_meets_the_same_refusal_in_the_guard(db, raises_pg,
+                                                                                            short_limit):
+    owner = psycopg2.connect(**{**db.cluster.admin_params, "dbname": db.name})
+    try:
+        with owner.cursor() as cur:
+            cur.execute("SELECT pg_sleep(%s)", (short_limit,))
+            with raises_pg(NOT_THIS_WAY):
+                cur.execute("INSERT INTO mg.proposals (consumer, body, target_path) VALUES ('someone', 'x', 'a.md')")
+        owner.rollback()
+        with owner.cursor() as cur:
+            cur.execute("INSERT INTO mg.proposals (consumer, body, target_path) VALUES ('someone', 'x', 'a.md')")
+        owner.commit()
+    finally:
+        owner.close()
+    assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 1
+
+
 # ------------------------------------------------- one rule per folder or note, whatever its spelling or locale
 
 E_ACUTE, COMBINING_ACUTE = chr(0xC9), chr(0x301)  # precomposed capital E with acute; the accent alone

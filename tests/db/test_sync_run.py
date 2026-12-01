@@ -208,82 +208,167 @@ def test_a_file_skipped_for_its_content_keeps_its_row(db, tmp_path):
 
 
 DEALS = parse_scope_map({"default": "public", "rule": [{"prefix": "Deals/", "scope": "finance"}]})
+PUBLIC = parse_scope_map({"default": "public"})
 _ROWS = "SELECT path, scope, content FROM mg.notes ORDER BY path"
+_VERSIONS = "SELECT path, scope, xmin::text, ctid::text, synced_at FROM mg.notes ORDER BY path"
 
 
-def test_a_new_scope_rule_reaches_rows_whose_file_is_skipped_for_its_content(db, tmp_path):
+# ------------------------------------------------- a row this run could not rewrite, under rules that changed
+# The row holds the text of an earlier run. No row changes scope without its file having been read in the same
+# run: when the rules give its path another scope, the row is withdrawn (deleted) and comes back with the text
+# its file has then.
+
+
+def test_a_rule_that_reserves_a_folder_withdraws_the_rows_whose_files_are_skipped(db, tmp_path):
     """Two notes synced as public; then a rule moves their folder to finance while one file is not UTF-8 and the
-    other is over the size limit. Both rows are kept, and both must leave the public scope in the same run."""
+    other is over the size limit. Neither row may stay readable as public, and neither is rewritten."""
     _write(tmp_path, "Deals/a.md", "# A\none")
     _write(tmp_path, "Deals/b.md", "# B\ntwo")
-    public = parse_scope_map({"default": "public"})
-    assert _counts(run_sync(db.dsn("sync"), tmp_path, public)) == (2, 0, 0, 0)
-    assert db.one("bob", "SELECT count(*) FROM mg.readable_notes") == 2
+    _write(tmp_path, "Projects/c.md", "# C\nthree")
+    assert _counts(run_sync(db.dsn("sync"), tmp_path, PUBLIC)) == (3, 0, 0, 0)
+    assert db.one("bob", "SELECT count(*) FROM mg.readable_notes") == 3
 
     (tmp_path / "Deals/a.md").write_bytes(b"\xff\xfe half written")
     (tmp_path / "Deals/b.md").write_bytes(b"x" * (sync.MAX_NOTE_BYTES + 1))
+    before = db.run("admin", _VERSIONS)
     dry = run_sync(db.dsn("sync"), tmp_path, DEALS, dry_run=True)
-    assert dry.rescoped == 2 and "rescoped=2" in dry.summary()
-    assert [r[1] for r in db.run("admin", _ROWS)] == ["public", "public"]
+    assert dry.withdrawn == 2 and " withdrawn=2 " in dry.summary() and "dry run" in dry.summary()
+    assert db.run("admin", _VERSIONS) == before  # a dry run writes nothing
 
     result = run_sync(db.dsn("sync"), tmp_path, DEALS)
-    assert result.exit_code == 0 and _counts(result) == (0, 0, 0, 0)
+    assert result.exit_code == 0 and _counts(result) == (0, 0, 1, 0)
     assert result.skipped["not_text"] == 1 and result.skipped["too_large"] == 1
-    assert result.rescoped == 2 and " rescoped=2 " in result.summary()
-    assert db.run("admin", _ROWS) == [("Deals/a.md", "finance", "# A\none"), ("Deals/b.md", "finance", "# B\ntwo")]
-    # bob reads public only: the rows are gone for him, by the view and by the search; alice (finance) keeps them.
-    assert db.one("bob", "SELECT count(*) FROM mg.readable_notes") == 0
+    assert result.withdrawn == 2 and " withdrawn=2 " in result.summary() and "rescoped" not in result.summary()
+    assert db.run("admin", _ROWS) == [("Projects/c.md", "public", "# C\nthree")]
+    assert db.run("admin", _VERSIONS) == [before[2]]  # the row the rule does not touch: not even rewritten
+    # bob reads public only: the rows are gone for him, by the view and by the search.
+    assert [r[0] for r in db.run("bob", "SELECT path FROM mg.readable_notes")] == ["Projects/c.md"]
     assert db.run("bob", "SELECT path FROM mg.search('one')") == []
-    assert db.one("alice", "SELECT count(*) FROM mg.readable_notes") == 2
-    assert db.run("alice", "SELECT path FROM mg.search('one')") == [("Deals/a.md",)]
 
-    assert run_sync(db.dsn("sync"), tmp_path, DEALS).rescoped == 0
+    again = run_sync(db.dsn("sync"), tmp_path, DEALS)
+    assert again.withdrawn == 0 and _counts(again) == (0, 0, 1, 0)
+
+
+def test_a_rule_that_opens_a_folder_never_shows_the_old_text_of_a_file_it_could_not_read(db, tmp_path):
+    """The other direction, which the old rule got wrong. A reserved note is rewritten without its figures and
+    its folder is then made public; the new file is too large for this run. Moving the row to `public` would have
+    published the text the owner had just taken out."""
+    _write(tmp_path, "Deals/a.md", "# A\nzebrasecret figures")
+    assert _counts(run_sync(db.dsn("sync"), tmp_path, DEALS)) == (1, 0, 0, 0)
+    assert db.one("bob", "SELECT count(*) FROM mg.readable_notes") == 0
+
+    (tmp_path / "Deals/a.md").write_text("# A\nnothing to hide " + "x" * 200, encoding="utf-8")
+    result = run_sync(db.dsn("sync"), tmp_path, PUBLIC, max_bytes=100)
+    assert db.run("bob", "SELECT path FROM mg.search('zebrasecret')") == []
+    assert db.one("bob", "SELECT count(*) FROM mg.readable_notes") == 0
+    assert db.run("admin", _ROWS) == []
+    assert result.skipped["too_large"] == 1 and result.withdrawn == 1 and result.exit_code == 0
+    assert _counts(result) == (0, 0, 0, 0)
+
+    # The first run that reads the file brings the note back, with the text it has now and the scope of the rules.
+    back = run_sync(db.dsn("sync"), tmp_path, PUBLIC)
+    assert _counts(back) == (1, 0, 0, 0) and back.withdrawn == 0
+    rows = db.run("admin", _ROWS)
+    assert [r[:2] for r in rows] == [("Deals/a.md", "public")] and "zebrasecret" not in rows[0][2]
+    assert db.one("bob", "SELECT count(*) FROM mg.readable_notes") == 1
 
 
 def test_a_kept_row_whose_scope_did_not_change_is_not_touched(db, tmp_path):
     _write(tmp_path, "Deals/a.md", "# A\none")
     _write(tmp_path, "Projects/b.md", "# B\ntwo")
     assert _counts(run_sync(db.dsn("sync"), tmp_path, DEALS)) == (2, 0, 0, 0)
-    versions = "SELECT path, scope, xmin::text, ctid::text, synced_at FROM mg.notes ORDER BY path"
-    before = db.run("admin", versions)
+    before = db.run("admin", _VERSIONS)
     assert [r[1] for r in before] == ["finance", "public"]
     (tmp_path / "Deals/a.md").write_bytes(b"\xff\xfe half written")
     (tmp_path / "Projects/b.md").write_text("x" * 200, encoding="utf-8")
     result = run_sync(db.dsn("sync"), tmp_path, DEALS, max_bytes=100)
     assert result.skipped["not_text"] == 1 and result.skipped["too_large"] == 1
-    assert result.rescoped == 0 and result.deleted == 0 and result.exit_code == 0
-    assert db.run("admin", versions) == before  # same row versions: no UPDATE reached them
+    assert result.withdrawn == 0 and result.deleted == 0 and result.exit_code == 0
+    assert " withdrawn=0 " in result.summary()
+    assert db.run("admin", _VERSIONS) == before  # same row versions: nothing reached them
 
 
-def test_a_rescoped_row_keeps_its_text_hash_and_dates(db, tmp_path):
-    _write(tmp_path, "Deals/a.md", "# A\none")
-    public = parse_scope_map({"default": "public"})
-    run_sync(db.dsn("sync"), tmp_path, public)
-    columns = "SELECT title, content, content_hash, tsv::text, modified_at, synced_at FROM mg.notes"
-    before = db.run("admin", columns)
-    (tmp_path / "Deals/a.md").write_bytes(b"\xff\xfe half written")
-    assert run_sync(db.dsn("sync"), tmp_path, DEALS).rescoped == 1
-    assert db.run("admin", columns) == before
-    assert db.one("admin", "SELECT scope FROM mg.notes") == "finance"
+def test_no_row_changes_scope_without_being_rewritten(db, tmp_path):
+    """Whatever a run does to a row whose rule changed, it never leaves the old row version under a new scope."""
+    _write(tmp_path, "Deals/read.md", "# Read\none")
+    _write(tmp_path, "Deals/skipped.md", "# Skipped\ntwo")
+    run_sync(db.dsn("sync"), tmp_path, PUBLIC)
+    before = {r[0]: r for r in db.run("admin", "SELECT path, scope, content_hash, synced_at FROM mg.notes")}
+    (tmp_path / "Deals/skipped.md").write_bytes(b"\xff\xfe half written")
+    result = run_sync(db.dsn("sync"), tmp_path, DEALS)
+    assert (result.withdrawn, result.updated + result.unchanged) == (1, 1)
+    after = {r[0]: r for r in db.run("admin", "SELECT path, scope, content_hash, synced_at FROM mg.notes")}
+    assert set(after) == {"Deals/read.md"} and after["Deals/read.md"][1] == "finance"
+    assert after["Deals/read.md"][2] == before["Deals/read.md"][2]  # the file was read: same text, new scope
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="needs file permissions (not root)")
-def test_a_new_scope_rule_reaches_rows_whose_file_cannot_be_read(db, tmp_path):
-    """An unreadable file makes the walk incomplete: nothing is deleted and the run exits 1, but the row must not
-    stay readable under the scope of an earlier run."""
+def test_an_incomplete_walk_withdraws_the_rows_a_changed_rule_reaches_and_no_others(db, tmp_path):
+    """An unreadable file makes the walk incomplete: nothing is deleted for being gone, and the run exits 1. A row
+    whose file could not be read and whose rule changed is withdrawn all the same; a row that is in the same state
+    under unchanged rules stays exactly as it was."""
     _write(tmp_path, "Deals/a.md", "# A\none")
+    _write(tmp_path, "Deals/gone.md", "# Gone\nfour")
     _write(tmp_path, "Projects/b.md", "# B\ntwo")
-    public = parse_scope_map({"default": "public"})
-    assert _counts(run_sync(db.dsn("sync"), tmp_path, public)) == (2, 0, 0, 0)
+    _write(tmp_path, "Projects/locked.md", "# Locked\nthree")
+    assert _counts(run_sync(db.dsn("sync"), tmp_path, PUBLIC)) == (4, 0, 0, 0)
+    before = {r[0]: r for r in db.run("admin", _VERSIONS)}
     (tmp_path / "Deals/a.md").chmod(0)
+    (tmp_path / "Projects/locked.md").chmod(0)
+    (tmp_path / "Deals/gone.md").unlink()  # gone, but an incomplete walk deletes nothing for that
     try:
         result = run_sync(db.dsn("sync"), tmp_path, DEALS)
     finally:
         (tmp_path / "Deals/a.md").chmod(0o644)
-    assert result.walk_errors == 1 and result.exit_code == 1 and result.deletions_skipped == "incomplete walk"
-    assert result.rescoped == 1 and _counts(result) == (0, 0, 1, 0)
-    assert db.run("admin", _ROWS) == [("Deals/a.md", "finance", "# A\none"), ("Projects/b.md", "public", "# B\ntwo")]
-    assert [r[0] for r in db.run("bob", "SELECT path FROM mg.readable_notes")] == ["Projects/b.md"]
+        (tmp_path / "Projects/locked.md").chmod(0o644)
+    assert result.walk_errors == 2 and result.exit_code == 1 and result.deletions_skipped == "incomplete walk"
+    assert result.withdrawn == 2 and _counts(result) == (0, 0, 1, 0)
+    after = {r[0]: r for r in db.run("admin", _VERSIONS)}
+    assert set(after) == {"Projects/b.md", "Projects/locked.md"}
+    assert after["Projects/locked.md"] == before["Projects/locked.md"]  # unreadable, rule unchanged: untouched
+    assert [r[0] for r in db.run("bob", "SELECT path FROM mg.readable_notes ORDER BY path")] == [
+        "Projects/b.md", "Projects/locked.md"]
+
+
+def test_an_empty_folder_withdraws_the_rows_a_changed_rule_reaches_and_no_others(db, tmp_path):
+    """A walk that finds nothing while the database holds notes deletes nothing and fails (an unmounted folder).
+    The rows whose scope the rules changed are withdrawn all the same: their text is from an earlier run, and
+    under the scope it had then it is no longer meant to be read."""
+    _write(tmp_path, "Deals/a.md", "# A\none")
+    _write(tmp_path, "Projects/b.md", "# B\ntwo")
+    assert _counts(run_sync(db.dsn("sync"), tmp_path, PUBLIC)) == (2, 0, 0, 0)
+    before = {r[0]: r for r in db.run("admin", _VERSIONS)}
+    empty = tmp_path / "unmounted"
+    empty.mkdir()
+
+    same = run_sync(db.dsn("sync"), empty, PUBLIC)  # unchanged rules: the refusal alone, nothing withdrawn
+    assert same.failed and same.exit_code == 1 and (same.deleted, same.withdrawn) == (0, 0)
+    assert {r[0]: r for r in db.run("admin", _VERSIONS)} == before
+
+    result = run_sync(db.dsn("sync"), empty, DEALS)
+    assert result.failed and result.exit_code == 1 and result.deleted == 0
+    assert result.deletions_skipped.startswith("no notes found") and result.withdrawn == 1
+    assert {r[0]: r for r in db.run("admin", _VERSIONS)} == {"Projects/b.md": before["Projects/b.md"]}
+
+    back = run_sync(db.dsn("sync"), tmp_path, DEALS)  # the folder is there again
+    assert _counts(back) == (1, 0, 1, 0) and back.exit_code == 0
+    assert [r[:2] for r in db.run("admin", _ROWS)] == [("Deals/a.md", "finance"), ("Projects/b.md", "public")]
+
+
+def test_withdrawn_rows_are_named_at_debug_only_and_counted_at_warning(db, tmp_path, caplog):
+    _write(tmp_path, "Zebradeals/zebra\u200bnote.md", "# Z\nzebracontent")
+    assert _counts(run_sync(db.dsn("sync"), tmp_path, PUBLIC)) == (1, 0, 0, 0)
+    (tmp_path / "Zebradeals/zebra\u200bnote.md").write_bytes(b"\xff\xfe half written")
+    reserved = parse_scope_map({"default": "public", "rule": [{"prefix": "Zebradeals/", "scope": "finance"}]})
+    with caplog.at_level(logging.DEBUG, logger="memory_gate.sync"):
+        assert run_sync(db.dsn("sync"), tmp_path, reserved).withdrawn == 1
+    messages = {r.levelno: [] for r in caplog.records}
+    for record in caplog.records:
+        messages[record.levelno].append(record.getMessage())
+    assert "withdrawn: Zebradeals/zebra\\u200bnote.md" in messages[logging.DEBUG]
+    warnings = [m for m in messages.get(logging.WARNING, []) if "withdrawn" in m]
+    assert len(warnings) == 1 and "1 note(s)" in warnings[0] and "zebra" not in warnings[0].lower()
+    assert all(m.isprintable() for level in messages.values() for m in level)
 
 
 # ------------------------------------------------------------------- swaps while the run is reading the folder
@@ -399,7 +484,7 @@ def test_every_run_states_the_default_scope_at_info(db, tmp_path, caplog):
 
 
 def test_hostile_names_in_debug_lines_of_a_run_are_neutralised(db, tmp_path, caplog):
-    """The lines of the run itself (inserted, deleted, rescoped) hold paths too: a valid note path may carry a bidi
+    """The lines of the run itself (inserted, deleted, withdrawn) hold paths too: a valid note path may carry a bidi
     override or a zero-width character, and a row to delete may have been written by other means."""
     _write(tmp_path, "plan\u202egnp.md", "a")
     db.add_note("gone\u200b\u202e.md", "old")

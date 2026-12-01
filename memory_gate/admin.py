@@ -77,6 +77,7 @@ READER, PROPOSER = "mg_reader", "mg_proposer"
 PUBLIC_SCOPE = "public"
 CATEGORIES = ("needs_approval", "auto_approve", "forbidden")
 MAX_POLICY_PREFIX = 500
+NOT_A_MARKER = "0P000"  # invalid_role_specification: what mg.scope_add raises for a marker role that is not plain
 
 # Every pattern below is used with fullmatch: with match, `$` also accepts a trailing newline.
 # A login role gets a name the catalog stores as typed (no folding, no quoting needed) and that the verifier does
@@ -176,19 +177,25 @@ def check_policy_prefix(prefix: str, *, removing: bool = False) -> str:
     how to write the prefix. The value is not repeated.
 
     A rule names a folder and everything below it (`Journal/log/`) or one note (`Journal/log.md`): written as a
-    raw string such as `inbox`, it would also cover `inbox-private/`. With `removing`, only what
-    no stored rule can hold is refused: a rule stored before the database asked for this shape stops the schema
-    from being applied until it is gone, so `policy unset` must still be able to name it."""
+    raw string such as `inbox`, it would also cover `inbox-private/`. With `removing`, only what no stored rule
+    can hold is refused: a rule stored before the database asked for this shape stops the schema from being
+    applied until it is gone, so `policy unset` must still be able to name it. The first version of the table
+    asked for a length and for no leading '/', nothing else: a rule with '..', a backslash or a control character
+    could be stored then, so those are refused only when a rule is set. What PostgreSQL text cannot hold at all (a
+    NUL, a lone surrogate) is refused either way. Removing deletes by the exact stored text, passed as a
+    parameter, and what is printed of it is neutralised, so nothing else is needed to make such a name safe."""
     if not isinstance(prefix, str) or not 1 <= len(prefix) <= MAX_POLICY_PREFIX:
         raise AdminRefused(f"invalid prefix: 1 to {MAX_POLICY_PREFIX} characters")
     if prefix.startswith("/"):
         raise AdminRefused("invalid prefix: it is relative to the vault root (no leading '/')")
-    if ".." in prefix or "\\" in prefix:
-        raise AdminRefused("invalid prefix: no '..' and no '\\' (no target path can contain them)")
-    if any(unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") for ch in prefix):
-        raise AdminRefused("invalid prefix: it contains a control character, a line separator or a lone surrogate")
+    if "\x00" in prefix or any(unicodedata.category(ch) == "Cs" for ch in prefix):
+        raise AdminRefused("invalid prefix: it contains a NUL character or a lone surrogate")
     if removing:
         return prefix
+    if ".." in prefix or "\\" in prefix:
+        raise AdminRefused("invalid prefix: no '..' and no '\\' (no target path can contain them)")
+    if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in prefix):
+        raise AdminRefused("invalid prefix: it contains a control character or a line separator")
     if _PREFIX_EMPTY_SEGMENT.search(prefix):
         raise AdminRefused("invalid prefix: it has an empty or '.' segment (write 'Folder/Sub/', not 'Folder//Sub/' "
                            "or './Folder/')")
@@ -375,9 +382,20 @@ def public_may_connect(cur: Any) -> bool:
     return bool(cur.fetchone()[0])
 
 
-# What a role holds, directly or through other roles, by memberships that carry privileges (inherited, or
-# reachable with SET ROLE). PostgreSQL 16 also records the creator of a role as a member WITH ADMIN OPTION only:
-# that row gives the right to grant the role, not the role, and is not counted.
+# The mg_* roles of every role that is neither a group nor PostgreSQL's own, asked in the two ways PostgreSQL has.
+#
+# `held`: memberships that carry privileges, directly or through other roles: inherited, or reachable with SET
+# ROLE. This is what lets a role use a group: read through mg_reader, propose, run as a tool. PostgreSQL 16 also
+# records the creator of a role as a member WITH ADMIN OPTION only: that row gives the right to grant the role, not
+# the role, so by this count the owner is no consumer and no service, and is not listed.
+#
+# The last column: every mg_* role the role is a member of as pg_has_role(..., 'MEMBER') says it, which also
+# counts a membership that carries neither INHERIT nor SET (WITH ADMIN TRUE, INHERIT FALSE, SET FALSE, for
+# example). That is the question the read wall asks: mg.can_read is pg_has_role(session_user, mg_scope_<scope>,
+# 'MEMBER'), so a scope held that way IS read. It is also how the server, mg.public_only and the tools count the
+# groups when they refuse a role that is more than its own. The listing therefore shows the scopes and the other
+# mg_* roles from this column, and marks the ones `held` does not have, so that an odd grant is seen instead of
+# hidden. For a superuser the answer is every role: PostgreSQL treats it as a member of all of them.
 _HELD = r"""
     WITH RECURSIVE held(member, roleid) AS (
         SELECT a.member, a.roleid FROM pg_catalog.pg_auth_members a WHERE a.inherit_option OR a.set_option
@@ -387,7 +405,10 @@ _HELD = r"""
     )
     SELECT r.rolname, r.rolcanlogin, r.rolsuper,
            pg_catalog.has_database_privilege(r.oid, pg_catalog.current_database(), 'CONNECT'),
-           coalesce(array_agg(g.rolname ORDER BY g.rolname) FILTER (WHERE g.rolname LIKE 'mg\_%%'), '{}')
+           coalesce(array_agg(g.rolname ORDER BY g.rolname) FILTER (WHERE g.rolname LIKE 'mg\_%%'), '{}'),
+           ARRAY(SELECT m.rolname FROM pg_catalog.pg_roles m
+                  WHERE m.rolname LIKE 'mg\_%%' AND pg_catalog.pg_has_role(r.oid, m.oid, 'MEMBER')
+                  ORDER BY m.rolname)
       FROM pg_catalog.pg_roles r
       LEFT JOIN held h ON h.member = r.oid
       LEFT JOIN pg_catalog.pg_roles g ON g.oid = h.roleid
@@ -404,10 +425,12 @@ class Member:
     login: bool
     superuser: bool
     connects: bool  # may connect to this database (roles are cluster-wide: it may belong to another one)
-    roles: tuple[str, ...]  # the mg_* roles it holds
+    roles: tuple[str, ...]  # the mg_* roles it holds by memberships that carry privileges
+    member_of: tuple[str, ...] = ()  # the mg_* roles it is a member of, as the read wall asks (a superset of roles)
 
     @property
     def scopes(self) -> list[str]:
+        """The scopes held by memberships that carry privileges: what `consumer add` grants."""
         return [r[len(SCOPE_PREFIX):] for r in self.roles if r.startswith(SCOPE_PREFIX)]
 
     @property
@@ -416,13 +439,34 @@ class Member:
 
     @property
     def is_consumer(self) -> bool:
+        """It can read, propose or holds a scope by a membership that carries privileges. A membership that
+        carries none does not make a consumer (the owner has one on every role it created); once a role is a
+        consumer, though, every scope the wall counts is shown for it."""
         return READER in self.roles or PROPOSER in self.roles or bool(self.scopes)
+
+    def _marked(self, role: str, shown: str) -> str:
+        if role in self.roles:
+            return shown
+        return f"{shown} (superuser)" if self.superuser else f"{shown} (not inherited)"
+
+    @property
+    def read_scopes(self) -> list[str]:
+        """The scopes mg.can_read answers yes for, each marked when it is not held by a membership that carries
+        privileges: `finance (not inherited)`."""
+        return [self._marked(r, _shown(r[len(SCOPE_PREFIX):])) for r in sorted({*self.roles, *self.member_of})
+                if r.startswith(SCOPE_PREFIX)]
+
+    def other_roles(self, own: Sequence[str]) -> list[str]:
+        """Every other mg_* role it is a member of, marked the same way. `own` are the groups the listing already
+        shows in their own columns, left out when they are held in the ordinary way."""
+        return [self._marked(r, _shown(r)) for r in sorted({*self.roles, *self.member_of})
+                if not r.startswith(SCOPE_PREFIX) and not (r in own and r in self.roles)]
 
 
 def members(cur: Any, name: str | None = None) -> list[Member]:
     cur.execute(_HELD, {"name": name})
-    return [Member(name, bool(login), bool(superuser), bool(connects), tuple(roles))
-            for name, login, superuser, connects, roles in cur.fetchall()]
+    return [Member(name, bool(login), bool(superuser), bool(connects), tuple(roles), tuple(member_of))
+            for name, login, superuser, connects, roles, member_of in cur.fetchall()]
 
 
 def role_exists(cur: Any, name: str) -> bool:
@@ -503,6 +547,11 @@ def apply_schema(conn: Any, out: Callable[[str], None], *, keep_public: bool = F
                            "you: see the rules with 'policy list', remove each one that does not end with '/' or "
                            "'.md' with 'policy unset PREFIX', add it again in the form you mean with 'policy set', "
                            "then apply the schema again")
+                elif getattr(exc, "pgcode", None) == NOT_A_MARKER:
+                    # mg.scope_add, which the first file calls for the scope public. The name is the schema's own.
+                    why = (". The marker role mg_scope_public exists and is not a plain marker role: it can log in "
+                           "or has an attribute. As a superuser: ALTER ROLE mg_scope_public NOLOGIN NOSUPERUSER "
+                           "NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS, then apply the schema again")
                 elif getattr(exc.diag, "constraint_name", None) == "policy_rules_folded_key":
                     why = (". Two stored policy rules name the same folder or note in two spellings (letter case "
                            "or Unicode form), and no rule is chosen for you: see the rules with 'policy list', "
@@ -521,6 +570,19 @@ def apply_schema(conn: Any, out: Callable[[str], None], *, keep_public: bool = F
         out(f"NOTE: PUBLIC may connect to database {_shown(database)} (every login role of the cluster). To close "
             "it, as the owner of the database: REVOKE ALL ON DATABASE <name> FROM PUBLIC, then GRANT CONNECT to "
             "the roles that need it")
+    with conn.cursor() as cur:
+        note_ascii_folding(cur, out)
+
+
+def note_ascii_folding(cur: Any, out: Callable[[str], None]) -> None:
+    """One plain line when lower() of this database leaves an accented capital as it is (the C locale: ASCII
+    letters only). mg.category compares rule and target lower-cased, so there a rule written `café/` does not cover
+    a target written `CAFÉ/`. Nothing fails: it is a limit the owner should know, said where the schema is
+    reported."""
+    cur.execute("SELECT lower(U&'\\00C9') = U&'\\00C9'")  # E with an acute accent, kept out of the statement
+    if cur.fetchone()[0]:
+        out("this database lower-cases ASCII letters only: policy rules match other letters case-sensitively "
+            "(limitation D9)")
 
 
 def schema_status(conn: Any, owner: Owner, out: Callable[[str], None]) -> int:
@@ -539,6 +601,7 @@ def schema_status(conn: Any, owner: Owner, out: Callable[[str], None]) -> int:
             + (" (the role of MG_OWNER_DSN)" if mine else " (NOT the role of MG_OWNER_DSN)"))
         out("PUBLIC may connect to this database: " + ("yes" if public_may_connect(cur) else "no"))
         out("the installed objects are not compared with the files: apply again after every upgrade")
+        note_ascii_folding(cur, out)
         return EXIT_OK if mine else EXIT_FAILED
 
 
@@ -725,15 +788,15 @@ def login_list(conn: Any, area: str, out: Callable[[str], None]) -> None:
         # login: the role may log in at all; connects: to this database. Roles are cluster-wide, so a role of
         # another Memory Gate database in the same cluster is listed too, with "no" in the second column.
         state = ("yes" if m.login else "no", "yes" if m.connects else "no")
+        # The scopes and the other roles are the ones the read wall and the role checks count (pg_has_role ...
+        # 'MEMBER'), marked when the membership carries no privilege: see the comment above _HELD.
         if area == "consumer" and m.is_consumer:
-            other = [r for r in m.roles if r not in (READER, PROPOSER) and not r.startswith(SCOPE_PREFIX)]
             rows.append((_shown(m.name), *state, "yes" if READER in m.roles else "NO",
-                         "yes" if PROPOSER in m.roles else "no", ", ".join(m.scopes) or "-",
-                         ", ".join(other) or "-"))
+                         "yes" if PROPOSER in m.roles else "no", ", ".join(m.read_scopes) or "-",
+                         ", ".join(m.other_roles((READER, PROPOSER))) or "-"))
         elif area == "service" and m.kinds:
-            groups = {SERVICE_KINDS[k].group for k in m.kinds}
-            rows.append((_shown(m.name), *state, ", ".join(m.kinds),
-                         ", ".join(r for r in m.roles if r not in groups) or "-"))
+            groups = [SERVICE_KINDS[k].group for k in m.kinds]
+            rows.append((_shown(m.name), *state, ", ".join(m.kinds), ", ".join(m.other_roles(groups)) or "-"))
     headers = (("role", "login", "connects", "reads", "proposes", "scopes", "other mg_* roles")
                if area == "consumer" else ("role", "login", "connects", "kind", "other mg_* roles"))
     for line in _table(headers, rows):
@@ -774,9 +837,10 @@ def policy_set(conn: Any, prefix: str, category: str, out: Callable[[str], None]
     _note_hidden(prefix, out)
     if category == "auto_approve":
         out("WARNING: under this prefix the proposals of a consumer that reads nothing but the scope public are "
-            "written to the vault without a person approving them (those of any other consumer still wait), and "
-            "their outcome lets a proposer probe notes it cannot read (threat model, D1). Use auto_approve only "
-            "for paths that every proposer may read anyway")
+            "written to the vault without a person approving them (those of any other consumer still wait, and so "
+            "does a proposal for a note that exists in another scope), and their outcome lets a proposer probe "
+            "notes it cannot read (threat model, D1). Use auto_approve only for paths that every proposer may read "
+            "anyway")
 
 
 def policy_unset(conn: Any, prefix: str, out: Callable[[str], None]) -> None:
@@ -981,6 +1045,9 @@ _HINTS = {
     "42501": f"the role of {OWNER_ENV} lacks a privilege for this (it must own schema mg and the database, hold "
              "CREATEROLE, and have ADMIN OPTION on the roles it changes)",
     "42710": "a role or an object with that name already exists",
+    NOT_A_MARKER: "a role with the name of the scope's marker role exists and is not a plain marker role (it can "
+                  "log in or has an attribute): as a superuser, ALTER ROLE mg_scope_<name> NOLOGIN NOSUPERUSER "
+                  "NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS, or choose another scope name",
     "23514": "the database refused the value (a CHECK constraint)",
     "22023": "the database refused the value",
     "55P03": "another session holds a lock: stop what is using the database and try again",

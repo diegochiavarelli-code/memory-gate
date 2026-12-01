@@ -139,10 +139,12 @@ docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm sync
     base_hash:    -
     length:       69 characters, 1 line(s)
     vault:        the note exists; no base_hash, so the text is appended without checking the note's content
-    ----- text (each line starts with '| '; a long line continues on rows starting with '|~') -----
+    note:         below, every line of the text starts with '| '; a long line continues on rows that start with '|~'
+    ----- text -----
     | Add a weather log section to the garden planner (suggested by alice).
     ----- end of text -----
-    approve with: approve 1 --revision 1   (or: reject 1 --revision 1)
+    approve with: approve 1 --revision 1
+    reject with:  reject 1 --revision 1
 
 The vault copy lives in the volume `mgdemo_vault`. To see its history, one commit per write:
 

@@ -7,7 +7,8 @@
 --   * target_path shape (CHECK constraints) and forbidden prefixes (trigger, also for direct owner inserts);
 --   * a policy rule names a folder ('Name/') or one note ('Name.md'), never a raw string (CHECK constraint);
 --   * at most settings.daily_proposal_cap proposals per consumer in the last 24 hours (trigger, serialized per
---     consumer with an advisory lock so concurrent calls cannot overshoot);
+--     consumer with an advisory lock so concurrent calls cannot overshoot; only in a read committed transaction,
+--     the one level at which the count is taken after the lock: any other is refused, 0A000);
 --   * idempotency: the same (consumer, idempotency_key) always returns the first proposal's id;
 --   * proposals are immutable: no UPDATE, DELETE or TRUNCATE, not even by the owner.
 
@@ -181,6 +182,25 @@ $$;
 
 -- Before insert: forbidden prefixes and the per-consumer daily cap. Runs as the inserting role, which is the
 -- owner (mg.propose is SECURITY DEFINER; nobody else has INSERT).
+-- The cap is a lock and then a count, and the count is right only if it sees what was committed before the lock
+-- was granted. In read committed every statement of this function takes a new snapshot, so it does. In a
+-- repeatable read or serializable transaction the snapshot is the one of the transaction's first statement: a
+-- session that looked at anything before other sessions of the same consumer filled the cap went on counting
+-- the rows of that moment, and inserted past the cap. Such a transaction is refused here (feature_not_supported,
+-- 0A000), where the counting is, so that an insert by the owner that does not come through mg.propose meets the
+-- same refusal; mg.propose says it first, before anything else. 'read uncommitted' is read committed in
+-- PostgreSQL and is served.
+-- The count is also right only if "the last 24 hours" end now. They end at now(), which is the moment the
+-- transaction started, and that is also what created_at records for the new row. A SQL client that opened read
+-- committed transactions on earlier days and kept them open counted from those days and dated its rows there:
+-- outside the window of every other session, and of every other such transaction, so each of them had a whole
+-- cap to itself. So a transaction that has been open for more than one minute is refused, with the same SQLSTATE
+-- as the wrong isolation level (feature_not_supported): a proposal is made in a transaction of its own. It is
+-- asked twice here: at the start, and again when the consumer's lock has been granted, because the wait for that
+-- lock is where a transaction that started young grows old (another session of the same consumer holds it for
+-- as long as it likes). After the second check created_at is at most a minute behind the clock, which is the
+-- error of the window. mg.propose asks first, before anything else, like the isolation level. created_at itself
+-- is not changed: it stays the start of the transaction, as now() is everywhere else in these files.
 CREATE OR REPLACE FUNCTION mg.proposals_guard()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER
@@ -189,7 +209,18 @@ AS $$
 DECLARE
   v_cap   integer;
   v_count integer;
+  v_level text := current_setting('transaction_isolation');
 BEGIN
+  IF v_level NOT IN ('read committed', 'read uncommitted') THEN
+    RAISE EXCEPTION 'a proposal can only be made in a read committed transaction (this one is %)', v_level
+      USING ERRCODE = 'feature_not_supported',
+            HINT = 'Call it in a transaction of its own, or one started with ISOLATION LEVEL READ COMMITTED.';
+  END IF;
+  IF clock_timestamp() - now() > interval '1 minute' THEN
+    RAISE EXCEPTION 'a proposal is made in a transaction of its own: this one has been open for more than one minute'
+      USING ERRCODE = 'feature_not_supported',
+            HINT = 'Commit or roll back, and call it again in a new transaction.';
+  END IF;
   IF mg.category(NEW.target_path) = 'forbidden' THEN
     RAISE EXCEPTION 'target_path is under a forbidden prefix'
       USING ERRCODE = 'MG403';
@@ -201,6 +232,12 @@ BEGIN
   v_cap := coalesce(v_cap, 30);
   -- Serialize inserts of the same consumer so that concurrent calls cannot all pass the count below.
   PERFORM pg_advisory_xact_lock(hashtextextended('mg.proposals:' || NEW.consumer, 0));
+  -- Asked again: the wait for the lock may have been long, and the count below starts at now().
+  IF clock_timestamp() - now() > interval '1 minute' THEN
+    RAISE EXCEPTION 'a proposal is made in a transaction of its own: this one has been open for more than one minute'
+      USING ERRCODE = 'feature_not_supported',
+            HINT = 'Commit or roll back, and call it again in a new transaction.';
+  END IF;
   SELECT count(*) INTO v_count
     FROM mg.proposals p
    WHERE p.consumer = NEW.consumer AND p.created_at > now() - interval '24 hours';
@@ -236,7 +273,13 @@ CREATE TRIGGER proposals_no_truncate BEFORE TRUNCATE ON mg.proposals
   FOR EACH STATEMENT EXECUTE FUNCTION mg.reject_change();
 
 -- The only way in. Records session_user as the consumer; replays with a known idempotency key return the
--- existing id without inserting (and without counting against the cap).
+-- existing id without inserting (and without counting against the cap). Before anything else it refuses a
+-- transaction that is not read committed (see mg.proposals_guard: the daily cap cannot hold in one), with the
+-- same message and SQLSTATE as the guard, so that the answer does not depend on which rows the caller's snapshot
+-- happens to hold: without it the replay of a key the snapshot does not see would fail in some other way.
+-- Then it refuses a transaction that has been open for more than one minute (see mg.proposals_guard: the cap is
+-- counted from the start of the transaction, and the row is dated there), again with the guard's message and
+-- SQLSTATE, and again for a replay too: one answer for an old transaction, whatever it asks.
 CREATE OR REPLACE FUNCTION mg.propose(
     p_body            text,
     p_target_path     text,
@@ -250,7 +293,18 @@ AS $$
 DECLARE
   v_consumer text := session_user;
   v_id       bigint;
+  v_level    text := current_setting('transaction_isolation');
 BEGIN
+  IF v_level NOT IN ('read committed', 'read uncommitted') THEN
+    RAISE EXCEPTION 'a proposal can only be made in a read committed transaction (this one is %)', v_level
+      USING ERRCODE = 'feature_not_supported',
+            HINT = 'Call it in a transaction of its own, or one started with ISOLATION LEVEL READ COMMITTED.';
+  END IF;
+  IF clock_timestamp() - now() > interval '1 minute' THEN
+    RAISE EXCEPTION 'a proposal is made in a transaction of its own: this one has been open for more than one minute'
+      USING ERRCODE = 'feature_not_supported',
+            HINT = 'Commit or roll back, and call it again in a new transaction.';
+  END IF;
   IF p_idempotency_key IS NOT NULL THEN
     -- The lock of the guard trigger, taken before the lookup: a retry that runs while the first call is still
     -- inserting waits here and then finds its row. Without it the retry went on to the insert, and when the first

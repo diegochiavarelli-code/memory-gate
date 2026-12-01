@@ -630,6 +630,58 @@ def test_public_only_is_false_in_every_doubt(db, login):
     assert db.run("admin", "SELECT decision, execution, decided_by FROM mg.outcomes") == [WAITS]
 
 
+def test_auto_approve_looks_at_where_the_text_lands(db):
+    """A proposer that reads only `public` is not enough: the note it appends to must not be a reserved one."""
+    db.run("admin", AUTO_RULE)
+    db.add_note("Journal/inbox/reserved.md", "A reserved note.", scope="journal")
+    db.add_note("Journal/inbox/open.md", "A note everybody reads.")
+    assert public_only(db, db.role("gate_bob")) is True
+    assert born(db, "gate_bob", target="Journal/inbox/reserved.md") == WAITS  # an existing note of a reserved scope
+    assert born(db, "gate_bob", target="Journal/inbox/open.md") == BY_POLICY  # an existing public note
+    assert born(db, "gate_bob", target="Journal/inbox/new.md") == BY_POLICY  # no note: nothing to judge by
+    assert born(db, "proposer", target="Journal/inbox/reserved.md") == WAITS
+    pending = db.run("approver", "SELECT target_path, target_scope, consumer_reads_target FROM mg.approval_queue "
+                                 "ORDER BY proposal_id")
+    assert pending == [("Journal/inbox/reserved.md", "journal", False)] * 2  # exactly as under needs_approval
+    assert db.one("writer", "SELECT count(*) FROM mg.write_queue") == 2
+    # The note of the moment decides: the same target, once its note is public, is approved by the policy.
+    db.run("admin", "UPDATE mg.notes SET scope = 'public' WHERE path = 'Journal/inbox/reserved.md'")
+    assert born(db, "gate_bob", target="Journal/inbox/reserved.md") == BY_POLICY
+    db.run("admin", "UPDATE mg.notes SET scope = 'finance' WHERE path = 'Journal/inbox/open.md'")
+    assert born(db, "gate_bob", target="Journal/inbox/open.md") == WAITS
+
+
+def test_the_landing_note_is_found_in_nfc_whatever_form_the_target_was_sent_in(db):
+    db.run("admin", AUTO_RULE)
+    composed, decomposed = "Journal/inbox/caf" + chr(0xE9) + ".md", "Journal/inbox/cafe" + chr(0x301) + ".md"
+    db.add_note(composed, "Coffee.", scope="finance")  # paths in mg.notes are NFC
+    assert born(db, "gate_bob", target=decomposed) == WAITS
+    assert born(db, "gate_bob", target=composed) == WAITS
+    assert born(db, "gate_bob", target="Journal/inbox/cafe.md") == BY_POLICY  # another name: another note
+
+
+def test_an_insert_that_does_not_come_through_propose_is_refused_not_approved(db, login, raises_pg):
+    """The birth trigger runs as the inserting role. Nobody but the owner holds INSERT on mg.proposals; a role that
+    was given it by mistake cannot ask the policy, the scopes or the notes, so its insert fails and nothing is
+    born, approved or not."""
+    db.run("admin", AUTO_RULE)
+    stray = login("stray", "mg_proposer", "mg_scope_public")
+    db.run("admin", sql.SQL("GRANT USAGE ON SCHEMA mg TO {0}; GRANT INSERT ON mg.proposals TO {0}; "
+                            "GRANT USAGE ON SEQUENCE mg.proposals_id_seq TO {0}").format(sql.Identifier(stray)))
+    with raises_pg(INSUFFICIENT_PRIVILEGE):
+        db.run("stray", "INSERT INTO mg.proposals (body, target_path) VALUES ('x', %s)", (AUTO_TARGET,))
+    assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 0
+    assert db.one("admin", "SELECT count(*) FROM mg.outcomes") == 0
+    # Even with the guard's own function in its hands, the birth trigger is where it stops.
+    db.run("admin", sql.SQL("GRANT EXECUTE ON FUNCTION mg.category(text), mg.proposals_guard() TO {0}; "
+                            "GRANT SELECT ON mg.settings, mg.policy_rules, mg.proposals TO {0}").format(
+                                sql.Identifier(stray)))
+    with raises_pg(INSUFFICIENT_PRIVILEGE):
+        db.run("stray", "INSERT INTO mg.proposals (body, target_path) VALUES ('x', %s)", (AUTO_TARGET,))
+    assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 0
+    assert db.one("admin", "SELECT count(*) FROM mg.outcomes") == 0
+
+
 def test_public_only_is_a_pinned_invoker_function_that_only_the_owner_may_call(db, raises_pg):
     signature = "mg.public_only(text)"
     assert db.run("admin", "SELECT prosecdef, provolatile::text, proconfig FROM pg_proc WHERE oid = %s::regprocedure",

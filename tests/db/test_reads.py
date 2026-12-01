@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
 
 import psycopg2
 import pytest
@@ -159,6 +160,51 @@ def test_scope_add_creates_marker_role_and_rejects_bad_names(db, raises_pg):
     for bad in ["Bad", "1abc", "a-b", "a" * 32, "x; drop role mg_reader"]:
         with raises_pg("22023"):
             db.run("admin", "SELECT mg.scope_add(%s)", (bad,))
+
+
+MARKER_ONLY = "NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+NOT_A_MARKER = "0P000"  # invalid_role_specification
+
+
+@pytest.mark.parametrize("attribute", ["LOGIN", "SUPERUSER", "CREATEDB", "CREATEROLE", "REPLICATION", "BYPASSRLS"])
+def test_scope_add_refuses_an_existing_marker_role_that_is_more_than_a_marker(db, raises_pg, attribute):
+    """A role named mg_scope_<name> that was there before the scope is not created again, so nothing made it a
+    marker: one that can log in, or has an attribute, is refused instead of becoming the key to a scope."""
+    if not db.one("admin", "SELECT rolsuper FROM pg_roles WHERE rolname = session_user"):
+        pytest.skip("the test administrator is not a superuser")
+    name = f"odd{secrets.token_hex(3)}"
+    role = sql.Identifier(f"mg_scope_{name}")
+    db.run("admin", sql.SQL("CREATE ROLE {} " + attribute).format(role))
+    try:
+        with raises_pg(NOT_A_MARKER) as info:
+            db.run("admin", "SELECT mg.scope_add(%s, 'An odd one.')", (name,))
+        assert f"mg_scope_{name}" in info.value.diag.message_primary
+        assert "not a plain marker role" in info.value.diag.message_primary
+        assert f"ALTER ROLE mg_scope_{name} {MARKER_ONLY}" in info.value.diag.message_hint
+        assert db.one("admin", "SELECT count(*) FROM mg.scopes WHERE name = %s", (name,)) == 0  # nothing registered
+        # Once it is a plain role it is accepted as the marker, as any role that was there before is.
+        db.run("admin", sql.SQL("ALTER ROLE {} " + MARKER_ONLY).format(role))
+        db.run("admin", "SELECT mg.scope_add(%s, 'An odd one.')", (name,))
+        assert db.one("admin", "SELECT description FROM mg.scopes WHERE name = %s", (name,)) == "An odd one."
+        db.run("admin", "SELECT mg.scope_add(%s)", (name,))  # and again, like the schema does for `public`
+    finally:
+        db.run("admin", "DELETE FROM mg.scopes WHERE name = %s", (name,))
+        db.run("admin", sql.SQL("DROP ROLE {}").format(role))
+
+
+def test_the_schema_is_not_applied_over_a_public_marker_role_that_can_log_in(db, raises_pg):
+    """schema/001_core.sql registers `public` on every run: an ordinary marker role passes, as it always did, and
+    one that was changed by hand stops the file instead of being used."""
+    db.apply_schema()  # the marker role exists since the first run: the ordinary case
+    db.run("admin", "ALTER ROLE mg_scope_public LOGIN")
+    try:
+        with raises_pg(NOT_A_MARKER):
+            db.apply_schema()
+    finally:
+        db.run("admin", "ROLLBACK")  # the file's own BEGIN left the session in a failed transaction
+        db.run("admin", "ALTER ROLE mg_scope_public NOLOGIN")
+    db.apply_schema()
+    assert db.one("bob", "SELECT mg.can_read('public')") is True
 
 
 def test_content_hash_and_tsv_are_computed_by_trigger(db):

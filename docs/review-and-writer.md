@@ -13,8 +13,11 @@ small one, `memory-gate-pending`, lets a scheduled job see that a proposal waits
 | `MG_APPROVER_DSN` | Postgres DSN of a LOGIN role that is a member of `mg_approver` only |
 | `MG_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING` (default), `ERROR` or `CRITICAL` |
 
-A superuser is refused, and so is a role outside `mg_approver`. A role that also holds other `mg_*` roles gets a
-warning.
+The role is refused when it cannot use `mg_approver`, and when it is, or is a member of, anything more: a
+superuser or another privileged attribute (`BYPASSRLS`, `CREATEROLE`, `REPLICATION`, `CREATEDB`), another `mg_*`
+role (the group of another tool, `mg_reader`, `mg_proposer`, a scope), a predefined `pg_*` role, the owner of
+schema `mg`. Memberships that are not inherited count. No role combines reading notes, deciding and writing: each
+tool refuses to run with a role that does.
 
 ### Commands
 
@@ -54,19 +57,36 @@ such as `\x1b`, `\u202e` or `\U000e0041`. Every line of the text is prefixed wit
 terminal is cut by the tool itself, and its further rows are prefixed with `|~ `: left to the terminal, a long
 line would wrap into rows without a prefix, and a text padded with spaces could draw rows that look like the
 tool's own. The labelled fields (`target_path`, `source` and the others) are cut the same way, with further rows
-that start with `~ ` under the value. Emoji and characters of ambiguous width count as two columns, so a row is
-cut early rather than late. So a proposal cannot hide part of itself or imitate the lines around it.
+that start with `~ ` under the value. Emoji and characters of ambiguous width count as two columns and a
+combining mark as one, so a row is cut early rather than late. The tool's own lines are cut the same way: no
+line of `show` is left to the terminal to wrap. So a proposal cannot hide part of itself or imitate the lines
+around it. When the output is not UTF-8 (a `C` or Latin-1 locale), every character outside ASCII is shown as an
+escape, so that what is measured is what is printed; `show` says so in a `note` row.
+
+The tables of `list` and `unwritten` follow the same rule: cells are measured in terminal columns, the free-text
+columns (consumer, target, first line, failure) give way first, and a row that would still pass the right margin
+is cut there and ends with `...`, so that no row wraps. On a narrow terminal the tables are trimmed hard: widen it, or
+read the proposal with `show`. On a terminal narrower than 40 columns `list`, `show` and `unwritten` print
+nothing but a line that says so, and exit 1. When the output is not a terminal the width is 80 columns; set
+`COLUMNS` for a script that reads the tables.
 
 `show` adds a warning:
 
 - when the text contains invisible or control characters, with their number;
 - when it contains the writer's reserved marker or the heading of a block;
-- when the text, the target path or the source contain right-to-left letters (Hebrew, Arabic): a terminal may
-  draw the digits and punctuation next to them in another order than they are stored;
+- when the text, the target path or the source contain right-to-left letters (Hebrew, Arabic) or Arabic-Indic
+  digits: a terminal may
+  draw the digits and punctuation next to them in another order than they are stored. A target path or a source
+  with such characters is followed by a row `escaped`, the same value with every non-ASCII character written as an
+  escape, which no terminal reorders;
 - when the text contains an HTML comment, which a Markdown viewer hides and an assistant reading the note still
   sees;
 - when the target note is in a scope its author cannot read: once approved, the outcome tells the consumer that
   the note exists and, if it sent a `base_hash`, whether that matches the note (D1).
+
+When the database has no note at the target path (a new note, or one the sync has not copied yet), `show` says so
+in a `note` row: the scope the note will get is decided by the sync's rules for that path, which the review tool
+does not know.
 
 The `source` field is free text from the consumer and is shown as such (`(stated by the consumer) ...`): it
 proves nothing about where a text comes from.
@@ -77,7 +97,7 @@ proves nothing about where a text comes from.
 |---|---|
 | 0 | done |
 | 1 | refused by the database: stale revision, transition not allowed, proposal not found or not in a queue |
-| 2 | configuration refused: `MG_APPROVER_DSN` missing, a superuser, a role outside `mg_approver`, no connection, `--vault` not a folder |
+| 2 | configuration refused: `MG_APPROVER_DSN` missing, a role that cannot use `mg_approver` or is more than an approver, no connection, `--vault` not a folder |
 
 ## Knowing that something waits
 
@@ -89,7 +109,7 @@ to your own tools; the role, the schedule and three recipes are in
 
 | Variable | Meaning |
 |---|---|
-| `MG_PENDING_DSN` | Postgres DSN of a LOGIN role that is a member of `mg_notifier` only. The login role of an approver works too. A superuser is refused |
+| `MG_PENDING_DSN` | Postgres DSN of a LOGIN role that is a member of `mg_notifier` only. The login role of an approver works too. A role that is more than one of the two is refused, as by the other tools |
 | `MG_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING` (default), `ERROR` or `CRITICAL` |
 
 ```sh
@@ -110,7 +130,7 @@ memory-gate-pending [--json | --quiet] [--older-than MINUTES]
 | 0 | nothing waits |
 | 10 | something waits |
 | 1 | database or permission error: no connection, the role may not call `mg.pending_summary()`, or `schema/004_pending.sql` was not applied |
-| 2 | configuration or usage error: `MG_PENDING_DSN` missing or not a connection string, a superuser, an unknown option, `--older-than` not a number from 0 up |
+| 2 | configuration or usage error: `MG_PENDING_DSN` missing or not a connection string, a role that is more than a notifier or an approver (a superuser, both groups, any other role on top), an unknown option, `--older-than` not a number from 0 up |
 
 So `memory-gate-pending || <your notifier>` in a crontab runs the notifier when something waits, and also when
 the check itself is broken; a script that needs to tell the two apart looks for 10.
@@ -174,10 +194,16 @@ Writes are append-only. The approved text goes at the end of the target note, af
 - A text containing `memory-gate:proposal=`, or the heading `Added via Memory Gate (`, is refused, by the server
   when it is proposed and by the writer, so a proposal cannot fake a block or the visible heading of one. The check reads the text the way a person or a language model would: after
   compatibility normalisation, without invisible characters, combining marks, terminal escape sequences and
-  whitespace, case folded, and with common look-alike dashes and letters (Cyrillic, Greek) folded to ASCII. So
-  `MEMORY-GATE: PROPOSAL=`, a fullwidth spelling or one split by zero-width characters is refused too. The same
-  holds for the text as a Markdown viewer would show it: character references (`&#40;`, `&lpar;`) decoded, and
-  emphasis, inline code, HTML tags and link addresses removed, so `**Added** via Memory Gate &#40;` is refused.
+  whitespace, case folded, and with look-alike dashes and letters folded to ASCII: the Cyrillic and Greek letters
+  that are drawn like a letter of the marker or of the heading as a small letter or as a capital (a Cyrillic or
+  Greek capital M reads as `M`). So `MEMORY-GATE: PROPOSAL=`, a fullwidth spelling or one split by zero-width
+  characters is refused too. The same holds for the text as a Markdown viewer would show it: character
+  references (`&#40;`, `&lpar;`) decoded, and emphasis, inline code, HTML comments, HTML tags (also with a `>`
+  inside a quoted attribute) and the addresses of links removed (inline links, also with a title, with escaped
+  or nested parentheses or a line ending in the address, and reference-style links with their definitions), and
+  with the bracket characters that are drawn like `(` read as one, so `**Added** via Memory Gate &#40;` and
+  `Added [via][1] Memory Gate (` are refused. Each construct is read by a rule of its own, not by a Markdown
+  parser: the check stops the plain cases, and W9 lists what still passes.
   The heading is still text for people: what proves where a block came from is the pair of marker comments, the
   record and, with git, the commit (W9).
 
@@ -198,13 +224,13 @@ the proposer sees only `failed`.
 | `other_spelling` | a folder or the note exists only under another spelling (letter case, or a look-alike letter the file system folds onto it); the writer never writes through such a name, because the policy rules were matched against the proposed spelling |
 | `body_contains_marker` | the text contains the reserved marker or the heading of a block, or a look-alike of either |
 | `target_missing` | `base_hash` is set but the note does not exist |
-| `stale_base` | the note's sha256 differs from `base_hash`, or the note changed while it was being written |
+| `stale_base` | the note's sha256 differs from `base_hash`, or the note changed while it was being written, or another file was put under its name while the writer was reading it |
 | `base_hash_required` | `--require-base-hash` and a proposal without `base_hash` targets an existing note |
 | `too_large` | the note is over 16 MiB |
 | `not_text` | the note is not UTF-8 text |
-| `block_altered` | the note already has a block marked with this proposal's id, and its text is not the proposal's |
-| `target_uncommitted` | with git: the note has changes that are not committed |
-| `git_failed` | with git: `git add` or `git commit` failed; the note is restored and unstaged |
+| `block_altered` | the note already has a block marked with this proposal's id, and its text is not the proposal's, or its header line is not the one the writer writes for this proposal and this consumer |
+| `target_uncommitted` | with git: the note differs from the last commit: changed, staged, not committed yet, in the commit and missing from the folder, or tracked by git under another letter case than the one in the folder (a rename that was not committed) |
+| `git_failed` | with git: the commit could not be made, the branch moved while the note was being written, git holds the path under another spelling at the moment of the commit, or a new note is at a path git ignores; the note is restored and nothing is staged |
 | `io_error` | the file system refused (the errno name is in the reason) |
 
 One more reason is written by the database, not by the writer: `stale claim`, when the approver releases a claim.
@@ -214,9 +240,12 @@ After the cause is fixed, the approver sends the item back with `requeue`, or re
 ### How a write is made
 
 Paths are normalised to NFC, like the sync does. Each write goes to a hidden temporary file in the same folder, is
-flushed to disk and renamed over the note. An existing note keeps its mode; a new note is linked into place
-without overwriting anything. The note is read again right before the rename: if it changed, a proposal with
-`base_hash` fails `stale_base`, one without is appended to the new text (three attempts, then `stale_base`).
+flushed to disk and renamed over the note. An existing note keeps its nine permission bits (no set-user-ID,
+set-group-ID or sticky bit); a new note is linked into place without overwriting anything. The note is opened
+without following a link and without waiting (a note swapped for a named pipe is refused, not waited for), and
+it must be the very file the lookup found: when another file was put under its name meanwhile, the writer looks
+the target up again. The note is read again right before the rename: if it changed, a proposal with `base_hash`
+fails `stale_base`, one without is appended to the new text (three attempts, then `stale_base`).
 One run at a time works on a vault: a run holds a lock on the vault folder (`flock`) from start to end, and a
 second run started meanwhile on the same machine does nothing and exits 0 (`writer did nothing: another writer
 run holds this vault`). `--dry-run` takes no lock.
@@ -224,10 +253,19 @@ run holds this vault`). `--dry-run` takes no lock.
 ### Git
 
 On with `--git`, off with `--no-git`, and by default on when the vault is inside a git work tree. Each write is
-committed alone (`git add -- PATH` and `git commit -- PATH`; hooks, signing, fsmonitor and git's automatic
-maintenance disabled) by
-"Memory Gate writer <writer@memory-gate.invalid>" with the message `memory-gate: proposal 12 from alice`.
+committed alone by "Memory Gate writer <writer@memory-gate.invalid>" with the message
+`memory-gate: proposal 12 from alice` (hooks, signing, fsmonitor and git's automatic maintenance disabled).
 `written_ref` is the commit id. Without git, `written_ref` is `sha256:<hash of the new file>`.
+
+The commit is built from the bytes the writer wrote, not from the file as it is a moment later, and on top of
+the commit the writer saw before it touched the note (`git hash-object`, a private temporary index,
+`git commit-tree`, then `git update-ref` with the old value). So a change that an editor saves right after the
+write is not swept into the proposal's commit: it stays in the folder as an uncommitted change. And when the
+branch moved in between (someone committed or pulled), nothing is committed, the note is restored and the item
+fails `git_failed`. The index is brought in step with the commit at the end; if another program holds the index
+locked at that moment, the write still counts, the log says to run `git reset -q -- <the note>`, and the next
+run refuses to start until that is done (staged changes). A new note at a path that git ignores is not
+committed: the item fails `git_failed`.
 
 The writer never starts `git gc`: after a commit git would start one in the background by itself, and in a
 repository with many loose objects (right after a vault's first `git add`) every commit of a run started one
@@ -239,10 +277,11 @@ unfinished claims. `--git` on a folder that is not inside a work tree, or withou
 
 ### Crash recovery
 
-If the note already holds the exact block of an item (marker, header line, same text), anywhere in the note,
-nothing is written again and the item is marked written. With git, an uncommitted note is committed first only
-when the block is the whole difference from its last commit; when the difference holds anything else (someone's
-edit next to the block), the item fails `target_uncommitted` and a person commits. If the note holds a block
+If the note already holds the exact block of an item (marker, the header line the writer writes for this
+proposal and this consumer with any date, same text), anywhere in the note, nothing is written again and the item
+is marked written. With git, an uncommitted note is committed first only when the block is the whole difference
+from its last commit, and only while the writer still holds the claim; when the difference holds anything else
+(someone's edit next to the block), the item fails `target_uncommitted` and a person commits. If the note holds a block
 marked with the item's id whose text is not the item's (edited by hand, or a marker typed in), the item fails
 `block_altered`: a second block with the same id would be wrong, and so would calling it written. This covers:
 
@@ -264,7 +303,7 @@ proposal or a note never appears.
 |---|---|
 | 0 | every item was written or marked failed |
 | 1 | something could not be finished: a database error, or the outcome could not be recorded after the vault was changed (the next run recovers it) |
-| 2 | configuration refused: a variable missing, a superuser, a role outside `mg_writer`, no connection, the vault not a folder, staged changes, `--max` below 1 |
+| 2 | configuration refused: a variable missing, a role that cannot use `mg_writer` or is more than a writer, no connection, the vault not a folder, staged changes, `--max` below 1 |
 
 ## Undoing a write
 
@@ -275,10 +314,11 @@ run the sync. See [operations.md](operations.md#an-approved-text-should-not-have
 
 ## Known limitations
 
-W1 to W11 and D8 in the [threat model](threat-model.md#known-limitations): proposals without `base_hash` are
+W1 to W12 and D8 in the [threat model](threat-model.md#known-limitations): proposals without `base_hash` are
 appended without a check, writes are append-only, a small race with editors remains, one writer per vault and
 machine, uncommitted notes wait for a person, a crash can leave a hidden temporary file, the vault root itself is
 trusted, the review tool is a terminal tool and nothing sends a notification (`memory-gate-pending` only makes the
 queue observable), the look-alike table covers the marker's own characters, the review tool escapes by rule and by
-list, the git configuration of the vault is trusted (clean filters run as the writer's user), and a slow writer
+list, the git configuration of the vault is trusted (clean filters run as the writer's user), the vault must
+hold still during a run (a folder renamed while it is open, a file system without hard links), and a slow writer
 can lose its claim.

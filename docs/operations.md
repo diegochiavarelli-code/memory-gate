@@ -82,11 +82,11 @@ memory-gate-admin service add notifier vault_notifier   # optional: the job that
 | Command | What it does |
 |---|---|
 | `memory-gate-admin schema apply` | applies every packaged schema file in order. Safe to repeat. On the first installation it also closes the database to PUBLIC (`REVOKE ALL ON DATABASE ... FROM PUBLIC`), so that only roles let in by name can connect; `--keep-public` leaves that out, for a database other applications share. Later runs never touch the privileges of the database |
-| `memory-gate-admin schema status` | says whether schema `mg` is installed, who owns it and whether PUBLIC may connect; exit code 1 when it is not installed |
+| `memory-gate-admin schema status` | says whether schema `mg` is installed, who owns it and whether PUBLIC may connect; exit code 1 when it is not installed. Like `schema apply`, it adds a line when the database lower-cases ASCII letters only (a `C` locale): policy rules then match other letters case-sensitively ([D9](threat-model.md#known-limitations)) |
 | `memory-gate-admin scope add NAME` | registers a scope and its marker role `mg_scope_NAME`; `memory-gate-admin scope list` shows the scopes with the number of notes in each |
 | `memory-gate-admin consumer add NAME` | creates the consumer's LOGIN role, in `mg_reader`, `mg_proposer` and the scope `public`, plus the scopes of `--scopes a,b` (they must be registered). `--read-only` leaves out `mg_proposer`, `--no-public` the scope `public`. Writes its token and DSN to a file |
 | `memory-gate-admin service add KIND NAME` | the same for a tool: `KIND` is `sync`, `approver` or `writer`, and the role is a member of that one group. Writes its DSN to a file |
-| `memory-gate-admin consumer list`, `memory-gate-admin service list` | the roles and the `mg_*` roles they hold (names only). Roles are cluster-wide: the column `connects` says whether a role may connect to this database |
+| `memory-gate-admin consumer list`, `memory-gate-admin service list` | the roles and the `mg_*` roles they hold (names only). Scopes are listed as the read wall counts them: a scope or a group held through a membership that carries neither `INHERIT` nor `SET` is shown too, marked `(not inherited)`. Roles are cluster-wide: the column `connects` says whether a role may connect to this database |
 
 `NAME` is a lower-case letter followed by lower-case letters, digits or `_`, and does not start with `mg_` or
 `pg_`. For a consumer it is also the `<NAME>` of its variables and its name in the verifier's expected file.
@@ -178,9 +178,12 @@ memory-gate-admin policy list
 The longest matching prefix wins; a path that matches none needs approval. A rule applies to proposals made after
 it is set. A prefix ends with `/` (a folder and everything below it) or with `.md` (that one note); anything
 else is refused, and so is a second rule for the same folder or note in another spelling (letter case, Unicode
-form). `auto_approve` writes without a person, only for a consumer that reads nothing but `public` (any
-other consumer's proposal still waits), and prints a warning: use it only for paths every proposer may read anyway
-([D1](threat-model.md#known-limitations)). If you keep the policy as a file
+form). `auto_approve` writes without a person, only for a consumer that reads nothing but `public` and is no
+more than a consumer, and not when the target is a note the database holds in another scope (those proposals
+still wait). It prints a warning: use it only for folders whose notes are all `public`
+([D1, D14](threat-model.md#known-limitations)). `policy unset` takes the prefix exactly as it is stored, also
+a rule stored by an older version in a shape that is refused today (`policy list` shows control characters as
+escapes: type the characters themselves). If you keep the policy as a file
 ([`kit/policy_rules.example.sql`](../kit/policy_rules.example.sql) makes the table equal to the file), change the
 file too, or the next scheduled run undoes the command.
 

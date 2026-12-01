@@ -51,22 +51,22 @@ the next section.
 
 | Threat | Actor | Mitigation | Evidence | Residual risk |
 |---|---|---|---|---|
-| Reading a scope without membership | consumer, compromised consumer | `mg.readable_notes` filters on the scopes of `session_user`; no direct read of `mg.notes`; a hidden note answers like a missing one | [T1](threat-tests.md#t1) | response times (D13); the oracle on approved proposals (D1); search results and `recent` list paths and titles of readable notes only, but a readable note may itself mention a hidden one |
+| Reading a scope without membership | consumer, compromised consumer | `mg.readable_notes` filters on the scopes of `session_user`; no direct read of `mg.notes`; a hidden note answers like a missing one | [T1](threat-tests.md#t1) | response times (D13); the oracle on approved proposals (D1); a client that writes its own SQL sees the executor's counts (D10); search results and `recent` list paths and titles of readable notes only, but a readable note may itself mention a hidden one |
 | Acting as another consumer | consumer, compromised consumer | one token per consumer, compared in constant time; the database records `session_user`, never a parameter | [T2](threat-tests.md#t2) | a stolen token is that consumer until it is revoked; no token expiry or rotation aid |
-| Instructions hidden in a note | malicious note or page | notes come back as data in a fixed JSON frame with an untrusted-data notice | [T3](threat-tests.md#t3) | the notice is advice to a model, not a control: a model may still follow the text. The damage is bounded to what that consumer can read and to proposals a person must approve (the policy alone approves only for a consumer that reads nothing but `public`); exfiltration through the client's other tools is not bounded (K2) |
+| Instructions hidden in a note | malicious note or page | notes come back as data in a fixed JSON frame with an untrusted-data notice | [T3](threat-tests.md#t3) | the notice is advice to a model, not a control: a model may still follow the text. The damage is bounded to what that consumer can read and to proposals a person must approve. Where the owner set `auto_approve`, the policy alone approves for a consumer that reads nothing but `public`: its text then reaches a note with no person reading it, and every assistant that reads that note meets it (D1); exfiltration through the client's other tools is not bounded (K2) |
 | A proposal that hides part of itself from the approver | compromised consumer, malicious page | every field is neutralised for the terminal; each line of the text is prefixed; invisible characters are counted | [T4](threat-tests.md#t4) | persuasive but visible text; homoglyphs in ordinary words; unusual tab stops |
 | A proposal changed after it was read | compromised consumer | proposals are immutable; every decision is compare-and-swap on `revision` | [T5](threat-tests.md#t5) | the owner or a superuser can drop the triggers (D3) |
-| A write outside the vault folder | compromised consumer | shape checks on the path; every component checked without following symbolic links; writes relative to held folder descriptors | [T6](threat-tests.md#t6) | hard links that already point outside; bind mounts and network file systems; the vault root itself (W7) |
+| A write outside the vault folder | compromised consumer | shape checks on the path; every component checked without following symbolic links; writes relative to held folder descriptors | [T6](threat-tests.md#t6) | hard links that already point outside; bind mounts and network file systems; the vault root itself (W7); a folder moved while a run holds it open (W12) |
 | Overwriting a person's edits | consumer, careless operator | append-only blocks; `base_hash`; re-read before the rename; with git, one commit per write | [T7](threat-tests.md#t7) | W1, W3 |
 | Forging the writer's marker | compromised consumer | one shared check that reads the text as a person or a model would | [T8](threat-tests.md#t8) | W9 |
 | A secret in a proposal | consumer | credential filter before the database; messages name the kind, never the value | [T9](threat-tests.md#t9) | S5 |
 | Leaks through logs and errors | careless operator | one metadata line per call; database errors reduced to class and SQLSTATE; fixed client messages | [T10](threat-tests.md#t10) | logs of the proxy, of Postgres and of the client; SDK validation messages echo the caller's own input to that caller |
-| A tool running with too much privilege | careless operator | every tool refuses a superuser login; the server checks each connection and refuses a role that holds a privileged attribute, is a member of a tool's group or of a read-all or write-all role, or has the schema's owner behind it ([server.md](server.md)); the verifier fails on privileged attributes | [T11](threat-tests.md#t11) | D3, V3 |
+| A tool running with too much privilege | careless operator | every tool refuses a superuser login; the server checks each connection and refuses a role that can do more than a consumer: it, or a role it is a member of, holds a privileged attribute, is a predefined `pg_*` role, a tool's group or the schema's owner, or holds in schema `mg` anything outside the written list of a consumer's privileges ([server.md](server.md)); the review tool, the writer, the sync and the notifier refuse a role that is more than a member of their own group: a privileged attribute, another `mg_*` role, a predefined role, the owner, or a privilege in schema `mg` that the group does not have; the verifier fails on privileged attributes | [T11](threat-tests.md#t11) | D3, V3; the check of the tools compares with their group as granted today (a grant to the group itself or to PUBLIC is not seen) and does not look at grant options, at the admin option on the group, or at types |
 | Privileges granted by mistake | careless operator | each schema file revokes PUBLIC and resets the project roles; the verifier compares with the documented matrix | [T12](threat-tests.md#t12) | privileges outside schema `mg`; default privileges for future objects; V1, V2, V4 |
 | Replays | consumer | `(consumer, idempotency_key)` is unique and returns the first proposal | [T13](threat-tests.md#t13) | D5, S6 |
 | Flooding the server or the approver | compromised consumer | length limits; a daily proposal cap per consumer; statement timeout; a cap on connections | [T14](threat-tests.md#t14) | S2, S3: an authenticated consumer can still slow the others down |
 | Eavesdropping | network attacker | none in the server | [T15](threat-tests.md#t15) | S1 |
-| A change reaches the vault without an approval | consumer, compromised consumer | consumer roles can only insert a proposal; only the approver's decision moves it to the write queue; the writer reads nothing but that queue | [T16](threat-tests.md#t16) | paths the owner marked `auto_approve`, for proposers that read nothing but `public`; a person who approves without reading; direct edits of the vault folder by whoever may write it |
+| A change reaches the vault without an approval | consumer, compromised consumer | consumer roles can only insert a proposal; only the approver's decision moves it to the write queue; the writer reads nothing but that queue | [T16](threat-tests.md#t16) | paths the owner marked `auto_approve`, for proposers that read nothing but `public` and notes that are not known to be reserved (D1, D14); a person who approves without reading; direct edits of the vault folder by whoever may write it |
 | An approved proposal is written twice | careless operator | a claim is compare-and-swap; a block already in place is recorded, not written again; a file lock on the vault | [T17](threat-tests.md#t17) | W4, D8 |
 | The record is rewritten | compromised consumer, careless operator | triggers refuse changes to proposals and history, for the owner too; every change adds a history row with the login role | [T18](threat-tests.md#t18) | D3; the history is not signed or chained |
 | A coding agent reads secrets on the vault machine | coding agent | `kit/hooks/guard_secrets.py` | [T19](threat-tests.md#t19) | H1 to H10 |
@@ -91,10 +91,16 @@ Component documents point here.
 - **D2 Roles are cluster-wide.** `mg_*` roles, scope roles included, are shared by every database on the server:
   run one Memory Gate database per cluster, or separate clusters. Membership of a scope role counts whether or
   not its privileges are inherited (`pg_has_role(..., 'MEMBER')`): a role granted `mg_scope_x` with
-  `INHERIT FALSE`, or through another role, reads scope `x`. The verifier reports memberships the same way.
+  `INHERIT FALSE`, or through another role, reads scope `x`; so does one granted with the admin option alone (`INHERIT FALSE, SET FALSE`). The verifier
+  reports memberships the same way, and `memory-gate-admin consumer list` marks such a scope `(not inherited)`.
 - **D10 The catalog is readable.** A role that can log in reads PostgreSQL's own catalog: the names of the scope
-  roles, who is a member of what, and the planner's row estimates of the tables. Over HTTP a consumer never holds its
-  DSN (the server does), so this matters to someone who obtained one, and to a client in stdio mode (S8).
+  roles, who is a member of what, and the planner's row estimates of the tables. It also sees how its own queries
+  ran: `EXPLAIN ANALYZE` on `mg.readable_notes` prints the rows the scope filter removed, so a query for one path
+  says whether a hidden note exists there, and a query for a folder says how many it holds. A hidden note answers
+  like a missing one in the tools of the server (with the one exception D1 describes for `propose` under an
+  `auto_approve` prefix), not to a client that writes its own SQL. Over HTTP a
+  consumer never holds its DSN (the server does), so this matters to someone who obtained one, and to a client in
+  stdio mode (S8).
 - **D7 No shared-role pooler.** Visibility follows `session_user`: every consumer must log in as its own role. A
   pooler that logs in once and then uses `SET ROLE` would see the union of all scopes.
 - **S9 The check for one role per consumer compares text.** The server refuses to start when the DSNs of two
@@ -102,6 +108,10 @@ Component documents point here.
   `127.0.0.1`, a port written out and left to its default) are not recognised as the same: two consumer names
   can then log in as one role and read the same scopes. Give every consumer its own LOGIN role;
   `memory-gate-verify` proves which role each DSN of its expected file logs in as (V2).
+- **S10 The server holds every consumer's credential.** It has no database account of its own, so its
+  environment carries the DSN and the token of each consumer for as long as it runs. Whoever reads the memory or
+  the environment of that process (the same user on the machine, a core dump, a flaw in the server) reads every
+  scope and proposes as anyone. Run it under a user of its own and keep its environment file private.
 - **K2 A client is not controlled after a read.** A consumer with a reserved scope can pass what it read to a web
   search or another tool. The policy template says how to configure clients; nothing here verifies it.
 - **K1 The written rules are not enforced.** `VAULT_SCHEMA.md` and the policy are documents. The database, the
@@ -135,8 +145,15 @@ Component documents point here.
   `written` or `failed`: with a guessed `base_hash` the proposer can test the content of a note it cannot read,
   and with a path below a note's name it can learn whether the note exists. `memory-gate-review show` warns the
   approver when the target is a note in a scope its author cannot read; it has no warning for a path next to
-  one, and under `auto_approve` nobody reads a warning: use `auto_approve` only for paths that every proposer may
-  read anyway.
+  one, nor a way to know the scope of a note that is not in the database yet (it says so), and under
+  `auto_approve` nobody reads a warning. The policy does not approve by itself a proposal for a note that the
+  database holds in a scope other than `public`: that proposal waits for a person, and the answer to `propose`
+  (`pending` where `approved` was expected) tells the proposer at once that such a note exists. A note that does
+  not exist yet, or that the sync has not copied (a new file, a note over 1 MiB, a row withdrawn because the rules
+  changed while its file could not be read), is not known to the database, which does not hold the sync's
+  rules: under an `auto_approve` prefix it is written with no person reading it, whatever scope the sync gives it
+  afterwards, and assistants that read that scope will read text nobody reviewed. Use `auto_approve` only for
+  folders whose notes are all `public`.
 - **D13 Response times are not equalised.** A hidden note answers like a missing one in text and in code, but
   nothing pads the time of a call: `fetch` of a hidden path and of a missing one, or a proposal aimed at each, may
   take different times. The difference was not measured.
@@ -154,13 +171,31 @@ Component documents point here.
   (default empty): an explicit `null` still means "not given", but the tool schema shows them as strings, not as
   nullable.
 - **D5 Permissive idempotency.** The same key with a different body returns the existing id, without an error.
-- **D6 Category is fixed at birth.** A policy rule added later does not affect proposals already queued.
-- **D9 Policy prefixes match letter case only as far as the database does.** The rules are compared on
-  `lower()` of both sides, which follows the database's locale: with the C locale only ASCII letters fold, and no
-  locale folds everything a file system may (on APFS the long s, U+017F, opens a folder spelled with `s`). A
-  spelling the database does not fold is not matched by a `forbidden` or `auto_approve` rule and gets the default,
-  or the rule of an enclosing prefix. The writer then refuses it when the path exists in the vault only under
-  another spelling (`other_spelling`); on a file system that keeps the spellings apart it is a different folder.
+- **D6 Category is fixed at birth.** A policy rule added later does not affect proposals already queued; nor does
+  a change to the proposer's roles, or a note that appears at the target afterwards.
+- **D14 "Reads nothing but `public`" is a photograph.** The policy approves by itself only for a role that, when
+  it proposes, is a member of no other scope and can do nothing more than a consumer. The database does not know
+  what the role could read a minute earlier: a consumer whose reserved scope was just revoked passes, and the
+  assistant behind it may still hold what it read. Remove the `auto_approve` rules, or disable the login, before
+  taking a scope away from a consumer that proposes under them.
+- **D15 A consumer is recorded by the name of its role.** Proposals, claims and the history store role names. A
+  role renamed with `ALTER ROLE ... RENAME` no longer sees its proposals, and a new role given the old name sees
+  them and inherits their idempotency keys. Do not rename or reuse the names of consumer roles.
+- **D16 The lock of a consumer's proposals can be taken by anyone.** `mg.propose` takes an advisory lock named
+  after the consumer for the length of its transaction. Any role that can log in can take the same lock and hold
+  it: that consumer's proposals then wait and fail with a timeout. It delays, it neither reads nor writes. Over
+  HTTP nobody holds a DSN; this matters to a client in stdio mode and to a stolen credential.
+- **D9 Letter case is compared in three places, by three rules.** Policy rules are compared in the database, on
+  `lower()` of both sides after NFC, which follows the database's locale: with the C locale only ASCII letters
+  fold (`memory-gate-admin schema apply` says so when it is the case). The sync compares the prefixes of its
+  scope map with Python's lower-casing, which follows Unicode whatever the database does. The file system has its
+  own rule, and no locale folds everything a file system may (on APFS the long s, U+017F, opens a folder spelled
+  with `s`). So a spelling the database does not fold is not matched by a `forbidden` or `auto_approve` rule and
+  gets the default, or the rule of an enclosing prefix, while the sync may still give the note the scope of the
+  folder as the rule spells it. The writer refuses such a path when it exists in the vault only under another
+  spelling (`other_spelling`); where nothing exists yet, a file system that keeps the spellings apart gets a new
+  folder under the spelling proposed. Name the folders of policy rules and of reserved scopes with ASCII letters,
+  or use a database whose locale folds the letters you use.
 - **D11 The `forbidden` answer is a probe.** A proposal under a `forbidden` prefix is refused at once (`MG403`)
   and is not stored, so the daily cap does not count it: a proposer can find out, without limit, which prefixes
   the owner marked `forbidden`. The answer depends on the rules only, never on the notes: it does not say whether
@@ -172,16 +207,29 @@ Component documents point here.
   operator's. A member of `mg_notifier` learns which consumers have pending proposals, how many and since when.
   Names are neutralised for a terminal, not for chat markup.
 - **W9 The look-alike table is small.** The marker and heading checks cover the characters of the marker and of
-  the heading only, not every Unicode confusable; a sufficiently exotic spelling could pass. It cannot fool the
+  the heading only (their Cyrillic and Greek look-alikes, capitals included), not every Unicode confusable, and
+  the Markdown it sees through is inline and reference links, character references, tags, HTML comments and
+  emphasis, each read by a rule of its own and not by a Markdown parser. So the check is a filter for the plain
+  cases, not a wall: a character reference inside a link title, an address, a comment or an attribute, one
+  construct inside another (a comment opener in a link title, a `](` in an attribute), text that a browser hides
+  (`<style>`, the `hidden` attribute, a comment closed with `--!>`), wikilinks, footnotes, image descriptions, a
+  zero for an "o" and brackets other than the listed look-alikes of `(` all pass. A person who approves sees the
+  raw text in `show`; under `auto_approve` nobody does. It cannot fool the
   writer's own parsing, which compares exact ASCII. The heading line of a block (`## Added via Memory Gate (...)`)
   is text for people, not proof of where a block came from: the proof is the pair of marker comments with the
   proposal id, the record in the database and, with git, the commit that added the block.
 - **W10 The review tool escapes by rule and by list.** It shows as escapes every control, format, unassigned
   and private-use character, every space other than the plain one, and a list of letters that are drawn as
   nothing. A font may draw other characters as blanks or alike; and it cuts long lines by an estimate of the
-  terminal's width (emoji and characters of ambiguous width count as two columns), which a terminal with unusual
-  fonts or settings may not share. Right-to-left letters are announced with a warning, not reordered: digits and
-  punctuation next to them may be drawn in another order than they are stored.
+  terminal's width (emoji, characters of ambiguous width and symbols count as two columns, a combining mark as
+  one), which a terminal with unusual fonts or settings may not share: the tool knows the widths of the Unicode
+  version its Python was built with, and a character that a later version made wide and that is not a symbol
+  would be counted narrow. Right-to-left letters and Arabic-Indic digits are announced with a warning, not reordered: digits and
+  punctuation next to them may be drawn in another order than they are stored (a path or a source that contains
+  them is shown a second time with every non-ASCII character escaped). The tool refuses to print on a terminal
+  narrower than 40 columns, and when its output is not UTF-8 it shows every character outside ASCII as an
+  escape. `approve` and `reject` answer with the number and the revision, not with the path
+  again: the revision is what binds the decision to the proposal that `show` printed.
 
 ### Writing to the vault
 
@@ -192,25 +240,38 @@ Component documents point here.
   inside a note are made by a person.
 - **W3 A small race with editors.** The re-read before the rename narrows, but cannot close, the window in which
   another program can change the note; an editor that writes the note in that window loses its change to the
-  rename. With git the previous content is in the history.
+  rename. With git the previous content is in the history, and the commit of a proposal holds exactly the bytes
+  the writer wrote, on top of the commit it saw: a change saved after the rename stays in the work tree,
+  uncommitted, and a branch that moved in between fails the write (`git_failed`).
 - **W4 One writer per vault.** One run at a time holds the vault (`flock`), on one machine only. Two writers on
   different machines sharing a vault (for example over a network file system) are not supported: the claim in
   the database still lets only one of them write an item, but a writer that shares its database role with another
   could resume the other's unfinished claim.
-- **W5 Git and file attributes.** With git, a note with uncommitted changes fails `target_uncommitted` and waits
-  for a person to commit (then `requeue`). The writer switches git's automatic maintenance off for its own
-  commits: packing the repository (`git gc`) is the owner's job. Only the file mode of a note is kept on rewrite, not its owner or
-  extended attributes.
+- **W5 Git and file attributes.** With git, a note that differs from the last commit (changed, staged, deleted
+  from the folder without a commit, or renamed in letter case only where the file system folds case) fails
+  `target_uncommitted` and waits for a person to commit (then `requeue`). One case of the last kind is seen only
+  at the commit: a repository with `core.ignorecase` off on a file system that folds case, when the tracked note
+  is gone and a note is proposed under the other spelling. The note is written, the commit is refused, the note
+  is taken back and the item fails `git_failed`. The writer switches git's automatic maintenance off for its own
+  commits: packing the repository (`git gc`) is the owner's job. Only the permission bits of a note are kept on rewrite, not its owner, its
+  set-user-ID, set-group-ID or sticky bits, or its extended attributes and ACLs: a note protected by an ACL alone
+  loses that protection at the first write.
 - **W11 The git configuration of the vault is trusted.** For its own git calls the writer switches off hooks,
   signing, the file system monitor and automatic maintenance. The rest of the configuration of the repository
   and of the user applies: above all, a clean filter named in `.gitattributes` and defined in the configuration
-  runs, as the writer's user, when the writer stages a note. A proposal cannot create either file (a target is
+  runs, as the writer's user, when the writer hashes a note for its commit. A proposal cannot create either file (a target is
   a `.md` note with no hidden segment); whoever can write the `.git/config` of the vault can run commands as
   the writer.
 - **W6 Leftover temporary files.** A crash in the middle of a write can leave a hidden `.mg-*.tmp` file next to the
   note. The sync ignores it (hidden), git shows it as untracked; delete it.
 - **W7 The vault root is trusted.** The writer trusts the folder given in `MG_VAULT_DIR` (a symlink there is
   followed once, at startup); only paths below it are checked.
+- **W12 The vault must hold still during a run.** The writer and the sync reach a folder through a descriptor
+  opened step by step without following links. A descriptor follows the folder, not its name: someone who can
+  write the vault and renames a folder while a run holds it open has the writer put the note where the folder
+  went (a commit still names the old path), and has the sync give the notes found there the scope of the old
+  path. On a file system without hard links a new note is put in place with a check followed by a rename: a file
+  created by someone else in between is replaced. Both need a program that writes the vault at that moment.
 - **D8 A slow writer can lose its claim.** If a claim is released as stale while the writer is still alive, the
   vault may already be changed when its `mark_written` is refused, and the record will say `failed`. Keep
   `claim_timeout_minutes` well above the real duration of a write. The writer re-reads `mg.my_claims` right before
@@ -240,6 +301,15 @@ Component documents point here.
   create files in the vault can put there any text they can read anyway; a hard link adds the files they can
   link without being able to read them, where the operating system allows that (on Linux, with
   `fs.protected_hardlinks` off) and the user that runs the sync can read them.
+- **Y9 The sync's credential decides every scope.** The database takes the scope of a note from the sync: the
+  rules that map folders to scopes live in the sync's file, not in the database, and no history of scope changes
+  is kept. Whoever holds `MG_SYNC_DSN` cannot read note text with it, but can make any note `public`. Guard it
+  like the vault itself.
+- **Y10 An incomplete run deletes nothing.** When a folder cannot be read, the run copies what it can and deletes
+  no row, so that an unreadable folder does not empty the database. A note moved to another folder in the
+  meantime is then in the database twice, and its old row keeps the scope of the old path until a complete run.
+  A row whose file was not read and whose path the rules now give another scope is withdrawn from the database
+  instead, whatever the run: it comes back when its file is read.
 
 ### Verifier
 

@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg2.extensions
@@ -371,14 +372,70 @@ def test_git_commit_per_write(db, repo):
 
 @needs_git
 def test_git_failure_marks_failed_and_restores(db, repo):
-    (repo / ".git/index.lock").write_text("", encoding="utf-8")
+    (repo / ".git/refs/heads/main.lock").write_text("", encoding="utf-8")  # the branch cannot be moved
+    head = git(repo, "rev-parse", "HEAD")
     pid = propose(db)
     approve(db, pid)
     result = write(db, repo, git=True)
     assert result.failed == {"git_failed": 1}
     assert (repo / "Projects/plan.md").read_text(encoding="utf-8") == "# Plan\n\nWater daily.\n"
+    (repo / ".git/refs/heads/main.lock").unlink()
+    assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain") == ""
+
+
+@needs_git
+def test_a_locked_index_leaves_the_commit_made_and_the_item_written(db, repo, monkeypatch, caplog):
+    """The commit does not go through the work tree's index, which is only brought in step afterwards. When that
+    fails the item is written all the same, with its commit; the log says so, and the next run refuses to start
+    until the index is put right (it would see a staged change it did not make)."""
+    monkeypatch.setattr(writer, "INDEX_RETRY_SECONDS", 0.01)
+    (repo / ".git/index.lock").write_text("", encoding="utf-8")
+    pid = propose(db)
+    approve(db, pid)
+    with caplog.at_level(logging.ERROR, logger="memory_gate.writer"):
+        result = write(db, repo, git=True)
     (repo / ".git/index.lock").unlink()
+    assert (result.written, result.errors, result.exit_code) == (1, 0, 0) and not result.failed
+    assert outcome(db, pid)[1:3] == ("written", git(repo, "rev-parse", "HEAD").strip())
+    assert git(repo, "show", "HEAD:Projects/plan.md").encode() == (repo / "Projects/plan.md").read_bytes()
+    assert "git reset" in caplog.text and "plan.md" not in caplog.text
+
+    second = propose(db, body="A second line.")
+    approve(db, second)
+    with pytest.raises(WriterConfigError, match="staged change"):
+        write(db, repo, git=True)
+    git(repo, "reset", "-q", "--", "Projects/plan.md")
     assert git(repo, "status", "--porcelain") == ""
+    assert write(db, repo, git=True).written_ids == [second]
+
+
+@needs_git
+def test_a_block_found_in_place_is_not_committed_once_the_claim_was_released(db, repo, monkeypatch):
+    """The writer died between the write and the commit, and the approver released its claim. A run that had
+    already read the claim finds the block in place: it must ask whether the claim is still its own before it
+    commits under the proposal's name, as it asks before a write."""
+    pid = propose(db)
+    rev = approve(db, pid)
+    db.one("writer", "SELECT mg.claim(%s, %s)", (pid, rev))
+    path = repo / "Projects/plan.md"
+    block = writer.render_block(pid, "Plant basil next to the tomatoes.", db.role("proposer"), datetime.now(UTC))
+    path.write_text(path.read_text(encoding="utf-8") + "\n" + block, encoding="utf-8")
+    db.run("admin", "UPDATE mg.settings SET value = '0' WHERE key = 'claim_timeout_minutes'")
+    real_apply = writer.Vault.apply
+
+    def release_then_apply(self, item, now, still_claimed=lambda: True):
+        now_rev = db.one("approver", "SELECT revision FROM mg.approved_unwritten WHERE proposal_id = %s", (pid,))
+        db.one("approver", "SELECT mg.release_stale(%s, %s)", (pid, now_rev))
+        return real_apply(self, item, now, still_claimed)
+
+    monkeypatch.setattr(writer.Vault, "apply", release_then_apply)
+    head = git(repo, "rev-parse", "HEAD")
+    result = write(db, repo, git=True)
+    monkeypatch.undo()
+    assert (result.resumed, result.skipped, result.written, result.errors) == (1, 1, 0, 0)
+    assert git(repo, "rev-parse", "HEAD") == head
+    assert git(repo, "status", "--porcelain") == " M Projects/plan.md\n"
+    assert outcome(db, pid)[1:] == ("failed", None, "stale claim")
 
 
 @needs_git
@@ -453,7 +510,7 @@ def test_logs_hold_no_text_and_no_paths_at_info(db, vault, caplog):
 
 
 @needs_git
-def test_end_to_end_on_a_copy_of_the_demo_vault(db, tmp_path, capsys):
+def test_end_to_end_on_a_copy_of_the_demo_vault(db, tmp_path, capsys, monkeypatch):
     """propose (alice) -> review approve -> writer (git) -> sync -> alice reads the block; bob never sees Finance,
     not even after a write into Finance."""
     vault = tmp_path / "vault"
@@ -471,6 +528,7 @@ def test_end_to_end_on_a_copy_of_the_demo_vault(db, tmp_path, capsys):
     public = propose(db, body="Add a column for rainfall.", target="Projects/garden-planner.md", who="gate_bob")
 
     env = {"MG_APPROVER_DSN": db.dsn("approver")}
+    monkeypatch.setenv("COLUMNS", "160")  # `list` cuts its rows at the width it prints for: room for whole paths
     assert review.main(["list"], env) == 0
     listing = capsys.readouterr().out
     assert "Finance/budget.md" in listing and "Projects/garden-planner.md" in listing

@@ -86,7 +86,7 @@ target path a category when the proposal is made:
 | Category | Effect |
 |---|---|
 | `needs_approval` (default) | the proposal waits for a person |
-| `auto_approve` | the proposal of a consumer that reads nothing but `public` goes straight to the write queue, decided by `policy`; any other consumer's waits for a person |
+| `auto_approve` | the proposal of a consumer that reads nothing but `public` and is no more than a consumer goes straight to the write queue, decided by `policy`, unless its target is a note the database holds in another scope; every other proposal waits for a person |
 | `forbidden` | `mg.propose()` fails with `MG403` |
 
 ### Outcomes and their states
@@ -193,8 +193,12 @@ The privilege table is in [`schema/README.md`](../schema/README.md#roles). In sh
 | writer (`mg_writer`) | the write queue and its own claims | claim, written, failed; the vault folder |
 | owner | everything | scopes, policy rules, settings, grants; it cannot rewrite proposals or history (triggers refuse) |
 
-No role combines reading notes, deciding and writing. The verifier fails when a consumer holds `mg_sync`,
-`mg_approver`, `mg_writer` or `mg_notifier`.
+No role combines reading notes, deciding and writing. Each program holds this about its own role: the server
+refuses, on every connection, a consumer that can do more than a consumer, and the review tool, the writer, the
+sync and the notifier refuse to run with a role that is more than a member of their own group (a privileged
+attribute, another `mg_*` role, a predefined role, the owner, or a privilege in schema `mg` that the group does
+not have). The verifier
+fails when a consumer holds `mg_sync`, `mg_approver`, `mg_writer` or `mg_notifier`.
 
 ## Design decisions and trade-offs
 

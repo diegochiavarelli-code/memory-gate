@@ -226,7 +226,7 @@ def test_the_approver_sees_every_hostile_text_neutralised(gate):
     for name, pid in ids.items():
         lines = []
         assert review.main(["show", str(pid)], env=env, out=lines.append) == 0, name
-        start = next(i for i, line in enumerate(lines) if line.startswith("----- text (each line starts with '| '"))
+        start = lines.index("----- text -----")
         end = lines.index("----- end of text -----")
         assert all(line.startswith(("| ", "|~ ")) for line in lines[start + 1:end]), name
         for line in lines:

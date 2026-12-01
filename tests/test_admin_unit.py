@@ -66,10 +66,18 @@ def test_policy_prefixes():
         assert admin.check_policy_prefix(prefix, removing=True) == prefix
     for prefix in ("", "/abs/", "x" * 501, "a/../b/", "a..b/", "a\\b/", "a\nb/", "a\x00b/", "a\x1b[0m/",
                    "a" + LINE_SEPARATOR + "/", "a" + chr(0xD800) + "/", None):
-        for removing in (False, True):
-            with pytest.raises(admin.AdminRefused) as info:
-                admin.check_policy_prefix(prefix, removing=removing)
-            assert str(info.value).startswith("invalid prefix")
+        with pytest.raises(admin.AdminRefused) as info:
+            admin.check_policy_prefix(prefix)
+        assert str(info.value).startswith("invalid prefix")
+    # Removing refuses only what no version of the table could ever store: the length and the leading '/' of its
+    # first CHECK, and what PostgreSQL text cannot hold (NUL, a lone surrogate).
+    for prefix in ("", "/abs/", "x" * 501, "a\x00b/", "a" + chr(0xD800) + "/", None):
+        with pytest.raises(admin.AdminRefused) as info:
+            admin.check_policy_prefix(prefix, removing=True)
+        assert str(info.value).startswith("invalid prefix")
+    # ... and accepts what the first version of the table accepted, so that such a rule can be named and removed.
+    for prefix in ("a/../b/", "a..b/", "a\\b/", "a\nb/", "a\x1b[0m/", "a" + LINE_SEPARATOR + "/", "..", "\\"):
+        assert admin.check_policy_prefix(prefix, removing=True) == prefix
 
 
 def test_a_policy_prefix_must_be_a_folder_or_a_note_and_the_message_says_how_to_write_it():

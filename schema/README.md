@@ -81,10 +81,25 @@ SQLSTATE of that error (`23514`) and what to do, not the rules: `memory-gate-adm
 `auto_approve` is for proposers that read nothing but `public`. A proposal under an `auto_approve` prefix is
 approved by the policy (`decided_by = 'policy'`) only when `mg.public_only()` is true for its consumer: the role
 exists, the scope `public` is registered and has its marker role, the role is a member of no other registered
-scope (as `mg.can_read` asks: indirect and `WITH INHERIT FALSE` memberships count), and it has no `SELECT` of its
-own on `mg.notes`. Every other proposal under such a prefix is born `pending` and waits for a person, exactly as
-under `needs_approval`: a consumer that reads a reserved scope could carry its text into a note everybody reads.
-The check is made when the proposal is made; the proposer sees `pending`, as for any proposal that waits.
+scope (as `mg.can_read` asks: indirect and `WITH INHERIT FALSE` memberships count), and neither the role nor any
+role it is a member of is more than a consumer: no privileged attribute (`SUPERUSER`, `BYPASSRLS`, `CREATEROLE`,
+`REPLICATION`, `CREATEDB`), no predefined `pg_*` role, no group of a tool, not the owner of the schema, and
+nothing in schema `mg` beyond a consumer's privileges. Those are a list written in the function, not read from
+the catalog (a yardstick read from the catalog moves with the mistake it should catch): `SELECT` on
+`mg.readable_notes`, `EXECUTE` on `mg.can_read`, `mg.search`, `mg.search_config`, `mg.propose` and
+`mg.my_proposals`, none of them with the grant option, no table, view, sequence or function owned, and no right
+to set `session_replication_role`. The server asks the same of every
+consumer on every connection. And the target must not be a note that `mg.notes` holds in a scope other than
+`public`: text nobody read does not land in a reserved note. Every other proposal under such a prefix is born
+`pending` and waits for a person, exactly as under `needs_approval`: a consumer that reads a reserved scope could
+carry its text into a note everybody reads. The check is made when the proposal is made (D6, D14); the proposer
+sees `pending`, as for any proposal that waits.
+
+`mg.propose` works in a read committed transaction of its own, and refuses (`0A000`) any other isolation level
+and a transaction that has been open for more than one minute: the daily cap is counted after a lock, only at
+that level does the count see what the other sessions committed while this one waited, and a proposal is dated
+at the start of its transaction. `mg.scope_add` refuses (`0P000`) a scope whose marker role already exists and can log in
+or has a privileged attribute.
 
 ## What the approver sees about the target
 
@@ -123,9 +138,13 @@ Errors raised by the schema carry their own SQLSTATE:
 | `MG423` | claimed by another writer |
 | `MG429` | daily proposal cap reached |
 
+Two refusals use standard codes: `0A000` (`mg.propose` in a transaction that is not read committed, or that has
+been open for more than one minute) and `0P000`
+(`mg.scope_add` over a marker role that can log in or has a privileged attribute).
+
 ## Known limitations
 
-D1 to D13 in the [threat model](../docs/threat-model.md#known-limitations): the outcome of an approved proposal
+D1 to D16 in the [threat model](../docs/threat-model.md#known-limitations): the outcome of an approved proposal
 as an oracle on notes its author cannot read, cluster-wide roles, immutability that the owner or a superuser can
 switch off, a search that does not use the GIN index, permissive idempotency, a category fixed when the proposal
 is made, no shared-role pooler, a slow writer that can lose its claim, policy prefixes that match letter case only

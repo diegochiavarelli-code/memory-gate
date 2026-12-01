@@ -5,8 +5,9 @@ Start: memory-gate-pending [--json | --quiet] [--older-than MINUTES]
     --quiet                print nothing on standard output; the exit code is the answer
     --older-than MINUTES   count only proposals that have been pending for at least that long
 Configuration (environment):
-    MG_PENDING_DSN    Postgres DSN of a LOGIN role that is a member of mg_notifier (and nothing more). The login
-                      role of an approver works too. A superuser is refused.
+    MG_PENDING_DSN    Postgres DSN of a LOGIN role that is a member of mg_notifier and of nothing more. The login
+                      role of an approver works too. A role that is more than one of the two is refused: a
+                      superuser, a role with another attribute or another mg_* or pg_* role, the schema owner.
     MG_LOG_LEVEL      DEBUG, INFO, WARNING (default), ERROR.
 
 Nothing announces a new proposal, and this tool does not either: it makes the approval queue observable, and the
@@ -25,7 +26,7 @@ Errors go to standard error and never show a DSN, a password or a database error
 
 Exit codes: 0 nothing waits; 10 something waits; 1 database or permission error (no connection, the role may not
 call mg.pending_summary, schema/004_pending.sql not applied); 2 configuration or usage error (MG_PENDING_DSN
-missing or not a connection string, a superuser, a bad option).
+missing or not a connection string, a role that is more than a notifier or an approver, a bad option).
 """
 
 from __future__ import annotations
@@ -44,7 +45,8 @@ from typing import Any
 import psycopg2
 import psycopg2.extensions
 
-from .roles import RoleRefused, connect, db_error
+from .roles import NotAMember, RoleRefused, connect, db_error
+from .roles import vet_role as roles_vet_role
 from .terminal import neutralise
 
 log = logging.getLogger("memory_gate.pending")
@@ -126,25 +128,17 @@ class Summary:
 
 
 def vet_role(cur: Any) -> None:
-    """Refuse a superuser; warn when the role holds more Memory Gate roles than this job needs.
-
-    Whether the role may call the function is left to the database: the call itself fails with insufficient
-    privilege, and main() says so.
+    """The rule of every tool (roles.vet_role), for the one group this job holds: mg_notifier, or mg_approver, the
+    documented alternative for a deployment without a notifier role. Never both, and nothing on top of either: a
+    superuser, another attribute, another mg_* role, a predefined role, the owner of the schema, and a role that
+    holds in schema mg a privilege its group does not or owns something there, are refused
+    (RoleRefused). A role that can use neither group is roles.NotAMember: main() answers it as the database would
+    have, with exit code 1, because it could not have called the function anyway.
     """
-    cur.execute("SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = session_user")
-    row = cur.fetchone()
-    if row is None or row[0]:
-        raise RoleRefused(f"{ENV_DSN} logs in as a superuser: use a LOGIN role that is a member of mg_notifier only")
-    cur.execute(r"SELECT g.rolname FROM pg_catalog.pg_roles g "
-                r"WHERE g.rolname LIKE 'mg\_%' AND pg_catalog.pg_has_role(session_user, g.oid, 'MEMBER')")
-    held = {r[0] for r in cur.fetchall()}
-    # An approver's login is the documented alternative to a notifier role; anything on top of either is more
-    # than a job that only counts should carry.
-    needed = "mg_notifier" if "mg_notifier" in held else "mg_approver"
-    extra = held - {needed}
-    if needed in held and extra:
-        log.warning("the role of %s is also a member of %d other Memory Gate role(s): a scheduled job should hold "
-                    "mg_notifier only", ENV_DSN, len(extra))
+    cur.execute("SELECT g.rolname FROM pg_catalog.pg_roles g WHERE g.rolname IN ('mg_notifier', 'mg_approver') "
+                "AND pg_catalog.pg_has_role(session_user, g.oid, 'USAGE')")
+    usable = {r[0] for r in cur.fetchall()}
+    roles_vet_role(cur, "mg_notifier" if "mg_notifier" in usable or not usable else "mg_approver", ENV_DSN)
 
 
 def read_summary(cur: Any, older_than: int = 0) -> Summary:
@@ -220,6 +214,9 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None,
             # The job only reads. Asked of the session too, so that nothing this tool may ever run can write.
             cur.execute("SET default_transaction_read_only = on")
             summary = read_summary(cur, args.older_than)
+    except NotAMember:
+        log.error("the role of %s may not read the pending summary (is it a member of mg_notifier?)", ENV_DSN)
+        return EXIT_ERROR
     except RoleRefused as exc:
         log.error("refused: %s", exc)
         return EXIT_CONFIG

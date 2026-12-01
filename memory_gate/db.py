@@ -1,7 +1,8 @@
 """Database access, one short connection per call with the DSN of the calling consumer.
 
 There is no shared pool: the database decides visibility from session_user, so a connection belongs to exactly one
-consumer and is closed after the call. Reads run in a read-only transaction; every statement has a timeout. A
+consumer and is closed after the call. Every call is one read committed transaction, whatever the default of the
+role or of the DSN; reads run in a read-only one; every statement has a timeout. A
 global semaphore caps the number of simultaneous connections; a call that waits too long fails with Busy.
 
 Errors are translated into GateError subclasses whose messages are safe to show to a client: they never contain
@@ -19,6 +20,7 @@ from typing import Any
 
 import psycopg2
 import psycopg2.errorcodes
+import psycopg2.extensions
 import psycopg2.extras
 
 from .config import Config
@@ -83,27 +85,140 @@ class InvalidInput(GateError):
     public = "the database rejected the input as invalid (check target_path, text length and base_hash)"
 
 
-# What makes a login more than a consumer, asked as the consumer itself. Roles are matched by oid, so a group that
-# does not exist in this cluster (an older PostgreSQL, a schema without the pending summary) is simply not found.
+# What makes a login more than a consumer, asked as the consumer itself, in one statement, on every connection.
+#
+# The question is about what the role can do, not about a list of names. Let X be every role the login is a member
+# of as pg_has_role(login, x, 'MEMBER') says it: itself, the roles it reaches through other roles, and the ones
+# granted WITH INHERIT FALSE or SET FALSE (a membership that gives nothing today still counts: it is one SET ROLE,
+# or one ALTER by whoever granted it, away from giving everything). The login is refused when any role in X
+#   1. is a superuser, or has BYPASSRLS, CREATEROLE, REPLICATION or CREATEDB;
+#   2. is a predefined role of PostgreSQL, whichever it is (the prefix pg_ is reserved for them): some read every
+#      table, some read and write files of the server, which is where the tables and perhaps the vault are;
+#   3. is the group of a tool (mg_sync, mg_approver, mg_writer, mg_notifier): their logins are not consumers;
+#   4. owns schema mg;
+#   5. holds in schema mg anything that is not in the list below, which is written out here, in `allowed`:
+#          SELECT   on the view readable_notes
+#          EXECUTE  on can_read(text), search(text, integer), search_config(),
+#                   propose(text, text, text, text, text), my_proposals(integer)
+#      and USAGE on the schema. That is all the schema files grant to mg_reader and mg_proposer. Beyond a
+#      consumer's is: any other privilege on any table, view or sequence of the schema, or on a column of one;
+#      EXECUTE on any other function; CREATE on the schema; one of the privileges of the list, or USAGE on the
+#      schema, held WITH GRANT OPTION (the role could pass it on); and owning a table, a view, a sequence or a
+#      function of the schema (the owner of a function replaces its body, and every consumer executes it).
+#      What the role holds is asked with the has_*_privilege functions, which count a grant to PUBLIC, the
+#      owner's rights and what the role inherits: so a grant to PUBLIC is beyond a consumer's too, and nobody is
+#      served until it is taken back.
+#
+#      The list is written out, and NOT read from the catalog as "whatever mg_reader and mg_proposer were
+#      granted", which is how this rule was written at first. A yardstick read from the catalog moves with the
+#      mistake it should catch: after `GRANT SELECT ON mg.notes TO mg_reader`, an operator's shortcut, every
+#      consumer held exactly what its group held, every one of them passed, and each read every note of every
+#      scope. With the list here that grant makes every consumer more than a consumer, and nobody is served
+#      until it is taken back. The price is that a change of the grants in the schema files has to be made here
+#      and in mg.public_only as well: tests/db/test_more_than_a_consumer.py compares both lists with what a
+#      freshly applied schema grants, and fails when one of the three differs.
+#      An object is recognised by its name inside the schema (found by the schema's oid) and, for a function, by
+#      the types of its arguments as pg_catalog.oidvectortypes prints them: no name of an object of the schema is
+#      resolved through the search_path, and none has to be visible to the consumer. (The types are printed as
+#      `text` and `integer` while those names mean the built-in types, which they do unless the session itself
+#      made a type called `text`: then they are printed with their schema and match nothing, and the casts of
+#      this statement fail before that. Either way such a session gets no answer and is not served.)
+# When mg_reader or mg_proposer does not exist this is not the schema the list was written for: refused.
+# Everything is passed as an oid, so nothing raises for a name that is not there; an answer of NULL (an object
+# dropped while the statement runs) is "not held". MAINTAIN exists from PostgreSQL 17, and naming it on 16 is an
+# error: it joins the privileges asked only where the server knows it. mg.public_only (schema/003_outcomes.sql)
+# asks the same of a proposer, in its own words: tests/db/test_more_than_a_consumer.py puts every case to both, so
+# that they cannot drift apart.
 _VET = """
-    SELECT r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolreplication OR g.names IS NOT NULL OR o.owns
-               AS privileged,
-           CASE WHEN r.rolsuper THEN 'superuser'
-                WHEN r.rolbypassrls THEN 'bypassrls'
-                WHEN r.rolcreaterole THEN 'createrole'
-                WHEN r.rolreplication THEN 'replication'
-                WHEN o.owns THEN 'owner of schema mg'
-                ELSE 'member of ' || g.names END AS why
-      FROM pg_catalog.pg_roles r,
-           LATERAL (SELECT string_agg(x.rolname::text, ', ' ORDER BY x.rolname) AS names
-                      FROM pg_catalog.pg_roles x
-                     WHERE x.rolname IN ('mg_sync', 'mg_approver', 'mg_writer', 'pg_read_all_data',
-                                         'pg_write_all_data')
-                       AND pg_catalog.pg_has_role(r.oid, x.oid, 'MEMBER')) g,
-           LATERAL (SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
-                                    WHERE n.nspname = 'mg'
-                                      AND pg_catalog.pg_has_role(r.oid, n.nspowner, 'MEMBER')) AS owns) o
-     WHERE r.rolname = session_user
+    WITH me AS (
+        SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = session_user
+    ), ns AS (
+        SELECT n.oid, n.nspowner FROM pg_catalog.pg_namespace n WHERE n.nspname = 'mg'
+    ), base AS (
+        SELECT b.oid FROM pg_catalog.pg_roles b WHERE b.rolname IN ('mg_reader', 'mg_proposer')
+    ), x AS (
+        SELECT m.oid, m.rolname::text AS name, m.rolsuper, m.rolbypassrls, m.rolcreaterole, m.rolreplication,
+               m.rolcreatedb
+          FROM me, pg_catalog.pg_roles m
+         WHERE pg_catalog.pg_has_role(me.oid, m.oid, 'MEMBER')
+    ), privilege (name, asked) AS (
+        VALUES ('SELECT', 'column'), ('INSERT', 'column'), ('UPDATE', 'column'), ('REFERENCES', 'column'),
+               ('DELETE', 'table'), ('TRUNCATE', 'table'), ('TRIGGER', 'table'),
+               ('USAGE', 'sequence'), ('SELECT', 'sequence'), ('UPDATE', 'sequence')
+        UNION ALL
+        SELECT 'MAINTAIN', 'table' WHERE pg_catalog.current_setting('server_version_num')::integer >= 170000
+    ), allowed (kind, name, arguments, privilege) AS (
+        VALUES ('view', 'readable_notes', '', 'SELECT'),
+               ('function', 'can_read', 'text', 'EXECUTE'),
+               ('function', 'search', 'text, integer', 'EXECUTE'),
+               ('function', 'search_config', '', 'EXECUTE'),
+               ('function', 'propose', 'text, text, text, text, text', 'EXECUTE'),
+               ('function', 'my_proposals', 'integer', 'EXECUTE')
+    ), beyond AS MATERIALIZED (
+        SELECT EXISTS (
+                   -- A privilege of the list is asked WITH GRANT OPTION: holding it is a consumer's, passing it on
+                   -- is not. Every other privilege is asked as it is.
+                   SELECT 1
+                     FROM pg_catalog.pg_class c
+                     JOIN privilege p ON (p.asked = 'sequence') = (c.relkind = 'S')
+                    CROSS JOIN LATERAL (
+                          SELECT p.name || CASE WHEN EXISTS (SELECT 1 FROM allowed a
+                                                              WHERE a.kind = 'view' AND c.relkind = 'v'
+                                                                AND a.name = c.relname AND a.privilege = p.name)
+                                                THEN ' WITH GRANT OPTION' ELSE '' END) AS beyond_it (privilege)
+                    WHERE c.relnamespace = (SELECT ns.oid FROM ns)
+                      AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+                      AND EXISTS (SELECT 1 FROM x
+                                   WHERE CASE p.asked
+                                         WHEN 'column'
+                                         THEN pg_catalog.has_any_column_privilege(x.oid, c.oid, beyond_it.privilege)
+                                         WHEN 'table'
+                                         THEN pg_catalog.has_table_privilege(x.oid, c.oid, beyond_it.privilege)
+                                         ELSE pg_catalog.has_sequence_privilege(x.oid, c.oid, beyond_it.privilege)
+                                         END))
+               OR EXISTS (
+                   SELECT 1
+                     FROM pg_catalog.pg_proc f
+                    CROSS JOIN LATERAL (
+                          SELECT CASE WHEN EXISTS (SELECT 1 FROM allowed a
+                                                    WHERE a.kind = 'function' AND a.name = f.proname
+                                                      AND a.arguments = pg_catalog.oidvectortypes(f.proargtypes))
+                                      THEN 'EXECUTE WITH GRANT OPTION' ELSE 'EXECUTE' END) AS beyond_it (privilege)
+                    WHERE f.pronamespace = (SELECT ns.oid FROM ns)
+                      AND EXISTS (SELECT 1 FROM x
+                                   WHERE pg_catalog.has_function_privilege(x.oid, f.oid, beyond_it.privilege)))
+               OR EXISTS (SELECT 1 FROM x
+                           WHERE pg_catalog.has_schema_privilege(x.oid, (SELECT ns.oid FROM ns),
+                                                                 'CREATE, USAGE WITH GRANT OPTION'))
+               OR EXISTS (SELECT 1 FROM x, pg_catalog.pg_class c
+                           WHERE c.relnamespace = (SELECT ns.oid FROM ns) AND c.relowner = x.oid)
+               OR EXISTS (SELECT 1 FROM x, pg_catalog.pg_proc f
+                           WHERE f.pronamespace = (SELECT ns.oid FROM ns) AND f.proowner = x.oid) AS held
+    ), triggers AS MATERIALIZED (
+        -- Not a privilege of schema mg, and worth all of them: a role that may set session_replication_role
+        -- switches off every trigger of its session, the cap and the birth of outcomes included.
+        SELECT EXISTS (SELECT 1 FROM x
+                        WHERE pg_catalog.has_parameter_privilege(x.oid, 'session_replication_role', 'SET')) AS off
+    ), found AS (
+        SELECT CASE WHEN bool_or(x.rolsuper) THEN 'superuser'
+                    WHEN bool_or(x.rolbypassrls) THEN 'bypassrls'
+                    WHEN bool_or(x.rolcreaterole) THEN 'createrole'
+                    WHEN bool_or(x.rolreplication) THEN 'replication'
+                    WHEN bool_or(x.rolcreatedb) THEN 'createdb'
+                    WHEN bool_or(x.oid = (SELECT ns.nspowner FROM ns)) THEN 'owner of schema mg'
+                    ELSE 'member of ' || string_agg(x.name, ', ' ORDER BY x.name) FILTER (
+                             WHERE starts_with(x.name, 'pg_')
+                                OR x.name IN ('mg_sync', 'mg_approver', 'mg_writer', 'mg_notifier')) END AS why
+          FROM x
+    ), verdict AS MATERIALIZED (
+        SELECT coalesce(found.why,
+                        CASE WHEN (SELECT count(*) FROM base) < 2 THEN 'mg_reader or mg_proposer is missing'
+                             WHEN beyond.held THEN 'privileges on schema mg beyond a consumer''s'
+                             WHEN triggers.off THEN 'may set session_replication_role' END) AS why
+          FROM found, beyond, triggers
+    )
+    SELECT verdict.why IS NOT NULL AS privileged, verdict.why
+      FROM me, verdict
 """
 
 
@@ -165,28 +280,37 @@ class Database:
         self._wait = config.db_wait_seconds
 
     def _options(self, dsn: str, readonly: bool) -> str:
-        """Session options: whatever the operator put in the DSN, then ours. Ours come last, so they win."""
-        ours = f"-c statement_timeout={self._config.statement_timeout_ms}"
+        """Session options: whatever the operator put in the DSN, then ours. Ours come last, so they win.
+
+        search_path is ours too: every query of the server names its schema, and the question of _VET uses
+        functions and operators of pg_catalog without naming it. Left to the role, a consumer that holds its DSN
+        and may create a function anywhere could set its own path (ALTER ROLE ... SET search_path) and put a
+        starts_with() of its own in front of the real one: the question would then answer what the role likes. An
+        option of the connection outranks a setting of the role."""
+        ours = f"-c statement_timeout={self._config.statement_timeout_ms} -c search_path=pg_catalog"
         if readonly:
             ours += " -c default_transaction_read_only=on"
         theirs = psycopg2.extensions.parse_dsn(dsn).get("options") or ""
         return f"{theirs} {ours}".strip()
 
     def _vet(self, cur: Any, consumer: str) -> None:
-        """Refuse a consumer whose DSN logs in as more than a consumer. Postgres treats a superuser as a member of
-        every role, so it would read every scope: the scoping would silently not apply. The same goes, one way or
-        another, for BYPASSRLS, CREATEROLE and REPLICATION, for the predefined roles that read or write every table,
-        for the owner of schema mg, and for the roles of the sync, the approver and the writer, whose logins are
-        not consumers.
+        """Refuse a consumer whose DSN logs in as more than a consumer (the rule is above _VET). Postgres treats a
+        superuser as a member of every role, so it would read every scope: the scoping would silently not apply.
+        The same goes, one way or another, for the other attributes, for the predefined roles, for the owner of
+        schema mg, for the roles of the tools, whose logins are not consumers, and for any role that was granted
+        in schema mg something a consumer is not.
 
-        Checked on every connection, which is every call: a role that an operator promotes while the server runs
-        is refused at its next call, not at the next restart."""
+        Checked on every connection, which is every call, before any query of the call: a role that an operator
+        promotes while the server runs is refused at its next call, not at the next restart. The client learns
+        only that it is misconfigured; the log says why."""
         cur.execute(_VET)
         row = cur.fetchone()
-        if row is None or row["privileged"]:
-            # The reason is a fixed word from the query: an attribute, a group name of the schema, or "owner".
+        if row is None or row["privileged"] is not False:
+            # The reason is a fixed phrase of the query: an attribute, "owner", or "member of" and the names of
+            # predefined roles and of the tools' groups, which nobody but PostgreSQL and the schema can create.
+            # No row at all: the login is not in the catalog, which only a role dropped in this instant can be.
             log.error("consumer=%s connects with a database role that is more than a consumer (%s): refused",
-                      consumer, (row or {}).get("why") or "superuser")
+                      consumer, (row or {}).get("why") or "role not found")
             raise Misconfigured()
 
     @contextmanager
@@ -212,7 +336,11 @@ class Database:
             except psycopg2.Error as exc:
                 raise _translate(exc) from None
             try:
-                conn.set_session(readonly=readonly, autocommit=False)
+                # The isolation level is named, not left to a default: a role or a DSN can carry another one
+                # (default_transaction_isolation), and mg.propose refuses any transaction that is not read
+                # committed, the only level at which its daily cap holds.
+                conn.set_session(isolation_level=psycopg2.extensions.ISOLATION_LEVEL_READ_COMMITTED,
+                                 readonly=readonly, autocommit=False)
                 with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                     self._vet(cur, consumer)
                     yield cur

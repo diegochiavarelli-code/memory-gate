@@ -78,15 +78,23 @@ _INLINE_CODE = re.compile(r"`[^`\n]*`")
 _WHITESPACE = re.compile(r"\s+")
 _ESCAPE_SEQUENCE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
                               r"|\x1b[ -/]*[0-~]")
-# Look-alikes of the marker's own characters that Unicode normalisation leaves alone (dashes, a few Cyrillic,
-# Greek and Armenian letters, colon and equals look-alikes, blank letters). Not a general confusables table.
+# Look-alikes of the marker's own characters that Unicode normalisation leaves alone (dashes, Cyrillic, Greek and
+# Armenian letters drawn like a letter of the marker as a small letter or as a capital, colon and equals
+# look-alikes, blank letters). The letters are those of memory_gate.validation._MARKER_FOLD for the marker (the
+# table is applied after case folding, so a capital reaches it through its small form). Not a general
+# confusables table.
 _FOLD = str.maketrans({
     **dict.fromkeys("‐‑‒–—―⁃−⸺⸻﹘﹣－", "-"),
-    **dict.fromkeys("аɑα", "a"), "е": "e", "ɡ": "g", **dict.fromkeys("ӏι", "l"),
-    **dict.fromkeys("оοօ", "o"), **dict.fromkeys("рρ", "p"), "ѕ": "s",
-    **dict.fromkeys("уү", "y"), **dict.fromkeys("։׃∶꞉", ":"),
+    **dict.fromkeys("аɑα", "a"), **dict.fromkeys("еєҽε", "e"), **dict.fromkeys("ɡԍ", "g"),
+    **dict.fromkeys("ӏιіɩ", "l"), **dict.fromkeys("мӎμϻ", "m"),
+    **dict.fromkeys("оοօ", "o"), **dict.fromkeys("рҏρ", "p"), "г": "r", "ѕ": "s", **dict.fromkeys("тҭτ", "t"),
+    **dict.fromkeys("уүұυγ", "y"), **dict.fromkeys("։׃∶꞉", ":"),
     **dict.fromkeys("═꞊゠", "="), **dict.fromkeys("\u115f\u1160\u3164\uffa0\u2800", None),
 })
+# Upright strokes that are drawn like the "l" of "proposal" in many fonts: a capital "I" (an "i" once case is
+# folded), a digit one, a bar, a dotless i. The marker has an "l" and no "i", so for the marker each of them reads
+# as "l" (memory_gate.validation._MARKER_STROKES is the same table).
+_STROKES = str.maketrans({"i": "l", "1": "l", "|": "l", "\u0131": "l"})
 # (kind, pattern): high-confidence formats only. The kind is reported, the matched text never is.
 _CREDENTIALS = (
     ("private key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")),
@@ -309,8 +317,10 @@ def _variation_selector(code: int) -> bool:
 
 
 def lookalike_markers(text: str) -> int:
-    """How many times the marker appears in `text` in a spelling that is not the exact ASCII one."""
-    seen = max(marker_form(text, s).count(MARKER) for s in (True, False))
+    """How many times the marker appears in `text` in a spelling that is not the exact ASCII one. The upright
+    strokes are read as "l" on top of the comparison form (see _STROKES): the marker holds none of them, so every
+    exact marker is still counted once, and `proposaI=`, `proposa1=` and `proposa|=` are counted too."""
+    seen = max(marker_form(text, s).translate(_STROKES).count(MARKER) for s in (True, False))
     return max(0, seen - text.count(MARKER))
 
 

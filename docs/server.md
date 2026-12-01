@@ -43,16 +43,36 @@ The server refuses to start:
 
 Messages name the variable, never its value. The server also refuses every call of a consumer whose DSN logs in as
 more than a consumer. The check runs on every connection, so a role changed while the server runs is refused at
-its next call. Refused:
+its next call. The question is what the role can do, not what it is called. Take the role and every role it is a
+member of, directly or through other roles, also when the membership was granted `WITH INHERIT FALSE` or
+`SET FALSE`. The consumer is refused when any of them:
 
-- a superuser (a member of every role, so it would read every scope), `BYPASSRLS`, `CREATEROLE`, `REPLICATION`;
-- a member, direct or not, of `mg_sync`, `mg_approver`, `mg_writer`, `pg_read_all_data` or `pg_write_all_data`;
-- the owner of schema `mg`, or a member of it.
+- is a superuser (a member of every role, so it would read every scope), or has `BYPASSRLS`, `CREATEROLE`,
+  `REPLICATION` or `CREATEDB`;
+- is a predefined role of PostgreSQL (`pg_read_all_data`, `pg_read_server_files`, `pg_monitor` and every other
+  `pg_*` role; the owner of the database is a member of `pg_database_owner`);
+- is the group of a tool: `mg_sync`, `mg_approver`, `mg_writer`, `mg_notifier`;
+- owns schema `mg`;
+- holds in schema `mg` anything more than a consumer's privileges, which are a list written in the code, not read
+  from the database: `SELECT` on `mg.readable_notes`, and `EXECUTE` on `mg.can_read`, `mg.search`,
+  `mg.search_config`, `mg.propose` and `mg.my_proposals`. Any other privilege on a table, a view, a sequence or a
+  function, the right to create objects in the schema, one of the listed privileges held with the grant option,
+  and the ownership of a table, a view, a sequence or a function of the schema are all more. A grant to `PUBLIC` counts, and so does a grant to
+  `mg_reader` or `mg_proposer` themselves: one `GRANT ... TO PUBLIC` in schema `mg`, a function created there and
+  left with its default privileges, or a shortcut such as `GRANT SELECT ON mg.notes TO mg_reader`, stops every
+  consumer until it is revoked.
 
-The client gets one fixed message; the log names the consumer and the reason.
+A role that may set `session_replication_role` (`GRANT SET ON PARAMETER`) is refused too: it could switch off
+every trigger of its session. The client gets one fixed message; the log names the consumer and the reason.
+`mg.public_only` asks the same question in the database before the policy approves a proposal by itself.
 
 Session options in a DSN (`options=...`) are kept; the server's own (`statement_timeout`, and read-only
-transactions for the read tools) come last, so they win.
+transactions for the read tools, and `search_path=pg_catalog`: the server's queries name their schema, and a
+role cannot put functions of its own in front of the ones the role check uses) come last, so they win. Every
+call runs in a read committed transaction,
+whatever default the role or the DSN carries: `mg.propose` refuses any other level, and a transaction that has
+been open for more than a minute, because the daily cap is counted correctly only in a fresh read committed
+transaction.
 
 The command takes two options, both for [Local stdio mode](#local-stdio-mode): `--stdio` and `--consumer NAME`.
 Without `--stdio` the server runs over HTTP as described here, `--consumer` is an error, and `MG_STDIO_CONSUMER`
@@ -287,8 +307,9 @@ Notes the caller may read whose file changed in the last `days` days, newest fir
 {"id": 12, "created_at": "...", "decision": "pending", "execution": "none", "revision": 1, "replayed": false}
 ```
 
-Nothing is written. The proposal waits for a person, unless the owner made its path `auto_approve`
-and the consumer reads nothing but `public` (then `decision` is `approved` and `execution` is `queued`). There is no argument for the consumer: the database
+Nothing is written. The proposal waits for a person, unless the owner made its path `auto_approve`, the consumer
+reads nothing but `public` and is no more than a consumer, and the target is not a note that the database holds
+in another scope (then `decision` is `approved` and `execution` is `queued`). There is no argument for the consumer: the database
 records the role the server logged in as. A replay of a proposal older than 366 days returns only
 `{"id": ..., "replayed": true}`.
 
@@ -314,11 +335,15 @@ The database enforces the same shape rules again, plus the path policy and the d
 | `days` | integer, default 7 | how far back, clamped to 1 to 366 |
 
 ```json
-{"proposals": [
+{"notice": "...",
+ "proposals": [
   {"id": 12, "created_at": "...", "target_path": "...", "source": "...", "idempotency_key": "...",
    "revision": 2, "decision": "approved", "execution": "written", "decided_at": "...", "updated_at": "..."}
 ]}
 ```
+
+`target_path`, `source` and `idempotency_key` are text the consumer itself sent, perhaps in an earlier conversation:
+the `notice` says they are data, like the notice of the read tools.
 
 The caller's own proposals, newest first, with their state: `decision` is `pending`, `approved` or `rejected`;
 `execution` is `none`, `queued`, `writing`, `written` or `failed`. The text is not returned, and neither is the
@@ -340,7 +365,7 @@ reach a client.
 | `target_path is in an area where proposals are not allowed` | `error:forbidden_path` | the path policy says `forbidden` (`MG403`) |
 | `daily proposal limit reached for this consumer, retry tomorrow` | `error:daily_cap` | the consumer already made `daily_proposal_cap` proposals (default 30) in the last 24 hours (`MG429`) |
 | `the database rejected the input as invalid (check target_path, text length and base_hash)` | `error:invalid_input` | a constraint the server's own checks did not catch |
-| `this consumer is misconfigured on the server; contact the operator` | `error:privileged_role` | the consumer's DSN logs in as more than a consumer: a superuser, a privileged attribute, a tool role or the owner (see [Configuration](#configuration)) |
+| `this consumer is misconfigured on the server; contact the operator` | `error:privileged_role` | the consumer's DSN logs in as more than a consumer: a privileged attribute, a predefined role, a tool's group, the owner, or a privilege in schema `mg` that consumers do not have (see [Configuration](#configuration)) |
 | `internal error` | `error:internal` | anything else |
 | a validation message (see `propose`) | `rejected:validation` | the proposal was refused before the database |
 
@@ -365,9 +390,9 @@ collects it. `consumer=` is always the consumer the process was started for.
 
 ## Known limitations
 
-S1 to S9 in the [threat model](threat-model.md#known-limitations): no TLS (put a reverse proxy in front), no
+S1 to S10 in the [threat model](threat-model.md#known-limitations): no TLS (put a reverse proxy in front), no
 throttling of failed logins and no request size limit of its own, connection slots shared by all consumers, the SDK's
 Host-header check is off, the credential filter is a safety net, `replayed` is information only, optional
-arguments are declared as plain strings, and the check that every consumer has its own role compares the DSNs
-as text. Search is a sequential scan of the readable notes (D4). In stdio mode
+arguments are declared as plain strings, the check that every consumer has its own role compares the DSNs
+as text, and the server's process holds the credentials of every consumer. Search is a sequential scan of the readable notes (D4). In stdio mode
 the client holds a database credential: see [What changes in the trust model](#what-changes-in-the-trust-model).

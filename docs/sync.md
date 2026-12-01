@@ -14,8 +14,10 @@ cron, a systemd timer or a file watcher. The folder is the source of truth; the 
 | `MG_SCOPES_FILE` | TOML file mapping path prefixes to scopes |
 | `MG_LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING`, `ERROR` or `CRITICAL` |
 
-The role is vetted before anything is read: a superuser is refused, a role that is not a member of `mg_sync` is
-refused, and a role that also holds other `mg_*` roles gets a warning. Two runs on the same database do not
+The role is vetted before anything is read. It is refused when it cannot use `mg_sync`, and when it is, or is a
+member of, anything more: a superuser or another privileged attribute, another `mg_*` role (a tool's group, a
+reader with scopes), a predefined `pg_*` role, the owner of schema `mg`. Memberships that are not inherited
+count. Two runs on the same database do not
 overlap: the second one is refused ("another sync is running on this database").
 
 `mg_sync` can write notes but cannot read their text back. It reads only the key columns (`path`, `scope`,
@@ -97,22 +99,26 @@ the middle of a write does not vanish from the copy.
 ## Rows that stay follow the current rules
 
 A row can outlive a run without being written by it: its file was skipped for its content (above), or the run
-deleted nothing (below). Such a row keeps its title, text and dates, but not its scope. The scope depends on the
-path only, so every run gives each remaining row the scope the scopes file gives its path now, and counts the rows
-it moved as `rescoped`. A new rule that moves a folder to a reserved scope therefore takes effect on every row in
-the same run, also on a note whose file can no longer be copied; without this the old row would stay readable
-under its old scope. A row whose scope is already right is not touched.
+deleted nothing (below). Such a row holds old text. It stays as long as the scopes file still gives its path the
+scope it has. When the rules now give that path another scope, the row is withdrawn: deleted from the database
+and counted as `withdrawn`. It comes back, with the text of the file and the right scope, at the first run that
+reads the file. So no row changes scope without its file having been read in the same run: a new rule that
+reserves a folder takes effect at once, also on a note whose file can no longer be copied, and a rule that opens
+a folder never shows readers the old text of a file the run could not read.
 
-If the database refuses such a change, the whole run fails with exit code 1 and writes nothing.
+This holds whatever the run: also after an incomplete walk, and when the folder is empty. A wrong scopes file
+together with an unmounted vault therefore withdraws every row whose scope would change; the next good run
+brings them back.
 
 ## Deletions
 
 Notes whose file is gone are deleted from the database, but only after a complete walk:
 
 - if any folder or file could not be read, or a folder was replaced by another folder or by a file while the run
-  was reading the vault, the run writes what it read, deletes nothing and exits 1 (the rows that stay still get
-  their current scope);
-- if the folder holds no notes at all while the database does, nothing is deleted and the run exits 1: an
+  was reading the vault, the run writes what it read, deletes no row for a missing file and exits 1 (a row whose
+  path the rules now give another scope is still withdrawn, see above);
+- if the folder holds no notes at all while the database does, no row is deleted for its missing file and the run
+  exits 1: an
   unmounted or wrong folder must not empty the database. Pass `--allow-empty` to empty it on purpose.
 
 `--dry-run` runs everything in a transaction that is rolled back, and reports the counts.
@@ -122,7 +128,7 @@ Notes whose file is gone are deleted from the database, but only after a complet
 The log holds counts only, after one line that states the default scope in use:
 
     scope map: 1 rule(s); notes outside every rule get scope public
-    sync finished: inserted=10 updated=0 unchanged=0 deleted=0 rescoped=0 skipped_hidden=2 skipped_symlink=0 skipped_changed=0 skipped_too_large=0 skipped_not_text=0 skipped_bad_path=0 skipped_duplicate_path=0 skipped_refused_by_db=0 walk_errors=0
+    sync finished: inserted=10 updated=0 unchanged=0 deleted=0 withdrawn=0 skipped_hidden=2 skipped_symlink=0 skipped_changed=0 skipped_too_large=0 skipped_not_text=0 skipped_bad_path=0 skipped_duplicate_path=0 skipped_refused_by_db=0 walk_errors=0
 
 Paths appear only at `DEBUG`, on one line each and with control, invisible and bidirectional characters shown as
 escapes (`\x1b`, `\u202e`): a file name cannot draw on the terminal or forge a log line. Note text, DSNs and
@@ -141,8 +147,9 @@ for the notes people edit by hand. See [operations.md](operations.md#scheduling)
 
 ## Known limitations
 
-Y1 to Y8 in the [threat model](threat-model.md#sync): every run reads the whole folder, the copy is one-way and
+Y1 to Y10 in the [threat model](threat-model.md#sync): every run reads the whole folder, the copy is one-way and
 the folder wins, a move or rename is a delete plus an insert, paths are case-sensitive in the database, only
 `title:` is read from the frontmatter and scope comes from the path only, a file changed during the run may be
 copied half-written until the next run, a note that grows past 1 MiB (the writer appends up to 16 MiB) is no
-longer copied, and a hard link is read like any other file.
+longer copied, a hard link is read like any other file, the sync's credential decides the scope of every
+note, and an incomplete run deletes nothing, so a moved note keeps its old row until a complete one.

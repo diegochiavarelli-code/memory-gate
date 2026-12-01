@@ -67,6 +67,6 @@ person, in the vault folder.
 ## Is every proposal read by a person?
 
 By default, yes. The owner can mark path prefixes `auto_approve` in `mg.policy_rules`; proposals for those paths
-go to the writer without a person when the proposer reads nothing but the `public` scope, and the record says
-they were decided by `policy`. A proposer that reads a reserved scope waits for a person there too: it could
+go to the writer without a person when the proposer reads nothing but the `public` scope and the target is not
+a note of another scope, and the record says they were decided by `policy`. A proposer that reads a reserved scope waits for a person there too: it could
 carry reserved text into a note everybody reads. There are no such rules unless the owner adds them.
