@@ -20,8 +20,10 @@
 -- the revision by exactly one and writes a history row.
 -- A proposal is born approved/queued, decided by 'policy', only when its target is under an auto_approve prefix
 -- AND its proposer can read nothing but the scope 'public' and is no more than a consumer (mg.public_only) AND the
--- target is not an existing note of another scope (mg.outcomes_birth); every other proposal is born pending/none
--- and waits for a person.
+-- folder of the target holds no note of another scope (mg.folder_reserved, asked by mg.outcomes_birth); every
+-- other proposal is born pending/none and waits for a person. The folder is asked again when the writer claims
+-- such an item (mg.claim): if a reserved note has appeared in it since, the item goes to approved/failed with the
+-- reason 'policy_recheck' instead of being handed to the writer, and waits for the approver.
 -- Roles (all through SECURITY DEFINER functions with compare-and-swap on the revision; no direct UPDATE):
 --   mg_approver : mg.decide, mg.requeue, mg.release_stale; reads mg.approval_queue and mg.approved_unwritten.
 --   mg_writer   : mg.claim, mg.mark_written, mg.mark_failed; reads mg.write_queue and mg.my_claims.
@@ -111,7 +113,11 @@ COMMENT ON TABLE mg.outcome_history IS
 --       3. is the group of a tool: mg_sync, mg_approver, mg_writer (the last two read other consumers' proposals
 --          in the queues) or mg_notifier;
 --       4. owns schema mg;
---       5. holds in schema mg anything that is not in the list written out in the function, in `allowed`:
+--       5. holds a membership WITH ADMIN OPTION, in whatever role (pg_auth_members.admin_option): it can make
+--          any role a member of that one, itself included when it only administers it. On a scope's marker role
+--          that is the power to decide who reads the scope; on mg_reader or mg_proposer, who is a consumer. A
+--          consumer is a member, never the one who hands memberships out;
+--       6. holds in schema mg anything that is not in the list written out in the function, in `allowed`:
 --              SELECT   on the view readable_notes
 --              EXECUTE  on can_read(text), search(text, integer), search_config(),
 --                       propose(text, text, text, text, text), my_proposals(integer)
@@ -129,9 +135,10 @@ COMMENT ON TABLE mg.outcome_history IS
 --          these files must be made in this list and in the server's as well; a test compares the three.
 --          An object is recognised by its name inside the schema's oid and, for a function, by its argument
 --          types as oidvectortypes prints them under this function's own search_path.
--- The server asks the same five of its own login on every connection (_VET in memory_gate/db.py): the two texts
+-- The server asks the same six of its own login on every connection (_VET in memory_gate/db.py): the two texts
 -- are one rule, and tests/db/test_more_than_a_consumer.py puts every case to both and compares both lists with
--- the grants of a freshly applied schema.
+-- the grants of a freshly applied schema. One thing only the server can ask, because it is about a session and
+-- not about a role: whether session_replication_role is 'origin' in the session it has just opened.
 -- What it does NOT know: it is a photograph of the grants at the moment of the proposal, so a role that held a
 -- reserved scope until a minute ago and lost it passes, with whatever it read while it held it.
 -- Roles and objects are handed over as oids, because the functions raise for a name that does not exist; given an
@@ -199,6 +206,7 @@ BEGIN
         OR starts_with(x.name, 'pg_')
         OR x.name IN ('mg_sync', 'mg_approver', 'mg_writer', 'mg_notifier')
         OR x.oid = v_owner
+        OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members a WHERE a.member = x.oid AND a.admin_option)
     UNION ALL
     SELECT 1
       -- A privilege of the list is asked WITH GRANT OPTION: holding it is a consumer's, passing it on is not.
@@ -241,19 +249,43 @@ BEGIN
 END
 $$;
 
+-- Does the folder this text lands in hold a note that is not public? The one question automatic approval asks
+-- about the target, at the birth of an outcome and again when the writer claims it. The folder is compared by
+-- mg.folder_key (001_core.sql): everything before the last '/', in NFC and lower case, so another letter case or
+-- another Unicode form of the same folder is the same folder, and so is the same file name spelled differently.
+-- It replaces a question about the note alone (a row of mg.notes with exactly the target's path), which two
+-- targets escaped: the path of a reserved note in another letter case, which on a file system that folds case IS
+-- that note, and a new note in a folder of reserved notes, whose scope the scope map decides by the folder and
+-- which nobody had read before it was written there.
+-- A note with no scope does not exist (the column is NOT NULL); IS DISTINCT FROM is there so that a doubt counts
+-- as reserved. What it does NOT know: it reads mg.notes, the copy the sync made. A reserved note that the sync
+-- has not copied yet, a folder that is reserved in the scope map but still empty, and a folder reached under
+-- another name through the file system are not seen. And only the folder itself is asked, not the folders above
+-- or below it: 'Projects/' with reserved notes says nothing about 'Projects/open/'.
+-- STABLE, SECURITY INVOKER, owner only: called by mg.outcomes_birth and mg.claim, which both run as the owner.
+CREATE OR REPLACE FUNCTION mg.folder_reserved(p_target_path text)
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, mg, pg_temp
+AS $$
+  SELECT EXISTS (SELECT 1
+                   FROM mg.notes n
+                  WHERE mg.folder_key(n.path) = mg.folder_key(p_target_path)
+                    AND n.scope IS DISTINCT FROM 'public')
+$$;
+
 -- Birth of an outcome, right after the proposal row. A proposal goes straight to the write queue, decided by
 -- 'policy', only when all three of these hold:
 --   * its target is under an auto_approve prefix;
 --   * its proposer reads nothing but 'public' and is nothing more than a consumer (mg.public_only above);
---   * the text does not land in a reserved note: mg.notes holds no row for the target with a scope other than
---     'public'. Without this, text that no person read was appended to an existing note of a reserved scope
---     whenever the owner had put that path under auto_approve. The note is found as the approver's views find it:
---     by its exact path, the target brought to NFC, because paths in mg.notes are NFC and the writer writes to the
---     NFC form.
+--   * the text does not land among reserved notes: the folder of the target holds no note with a scope other than
+--     'public' (mg.folder_reserved above). Without this, text that no person read was appended to an existing
+--     note of a reserved scope, or written as a new note beside reserved ones, whenever the owner had put that
+--     path under auto_approve.
 -- Every other proposal is born pending, exactly as under needs_approval. What the database cannot judge stays as
--- it was: a target with no row in mg.notes is a note that does not exist yet, or one the sync has not copied (or
--- one the vault's file system reaches under another spelling, which the writer refuses), and nothing here says
--- which scope it will have.
+-- it was: a folder with no row in mg.notes is a folder that does not exist yet, or one the sync has not copied,
+-- and nothing here says which scope its notes will have. mg.claim asks the third question again, because the
+-- answer is a photograph and the item may wait in the queue.
 -- The role asked about is the consumer recorded on the proposal: mg.propose stores session_user there, and it is
 -- the name the approver sees. The proposer learns little that is new: it already reads decision and execution of
 -- its own proposals, and a proposal that waits under an auto_approve prefix tells it only that a person will look.
@@ -269,10 +301,7 @@ DECLARE
   v_by_policy boolean := false;
 BEGIN
   IF mg.category(NEW.target_path) = 'auto_approve' AND mg.public_only(NEW.consumer) THEN
-    v_by_policy := NOT EXISTS (SELECT 1
-                                 FROM mg.notes n
-                                WHERE n.path = normalize(NEW.target_path, NFC)
-                                  AND n.scope IS DISTINCT FROM 'public');
+    v_by_policy := NOT mg.folder_reserved(NEW.target_path);
   END IF;
   IF v_by_policy IS TRUE THEN
     INSERT INTO mg.outcomes (proposal_id, decision, execution, decided_by, decided_at)
@@ -478,18 +507,45 @@ $$;
 
 -- Writer: take a queued item before touching the vault. Of two concurrent claims only one wins; the other gets
 -- MG409 because the revision has moved.
+-- An item that the policy approved and that nobody has touched since is asked the folder question of its birth
+-- once more (mg.folder_reserved): between the birth and the claim the sync may have copied a reserved note into
+-- the folder, and no person ever looked at this text. Such an item is not handed over: in this same call it goes
+-- queued -> writing -> failed, with the reason 'policy_recheck', and the function returns NULL instead of a
+-- revision. Two steps, because the rules of mg.outcomes_transition know no road from queued to failed and this is
+-- not the place to open one; the history shows both, with the writer's login. It is returned and not raised: an
+-- exception would undo the change it reports. A writer that holds NULL holds no claim: mg.my_claims has no row
+-- for it, and mg.mark_written and mg.mark_failed refuse it (MG409 for NULL, MG422 for any number).
+-- The item then waits in mg.approved_unwritten like every failed write. The approver who requeues it has seen the
+-- text and the column target_folder_reserved, so the question is not asked again: "untouched since birth" is
+-- revision 1 (every change bumps it; a requeued item is at 4 or more), and decided_by stays 'policy' for the
+-- record. Nothing returns to pending. An item a person approved is never asked: that person saw where it lands.
+-- Only the folder is asked again, not mg.public_only: what the proposer could read when it wrote the text is a
+-- fact of that moment, and a later grant does not change what the text can contain.
 CREATE OR REPLACE FUNCTION mg.claim(p_proposal_id bigint, p_expected_revision integer)
 RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, mg, pg_temp
 AS $$
 DECLARE
-  v_row mg.outcomes;
+  v_row    mg.outcomes;
+  v_target text;
 BEGIN
   v_row := mg.outcome_lock(p_proposal_id, p_expected_revision);
   IF NOT (v_row.decision = 'approved' AND v_row.execution = 'queued') THEN
     RAISE EXCEPTION 'transition not allowed: %/% -> approved/writing', v_row.decision, v_row.execution
       USING ERRCODE = 'MG422';
+  END IF;
+  IF v_row.decided_by = 'policy' AND v_row.revision = 1 THEN
+    SELECT p.target_path INTO v_target FROM mg.proposals p WHERE p.id = p_proposal_id;
+    IF mg.folder_reserved(v_target) IS NOT FALSE THEN
+      UPDATE mg.outcomes o
+         SET revision = o.revision + 1, execution = 'writing', claimed_by = session_user, claimed_at = now()
+       WHERE o.proposal_id = p_proposal_id;
+      UPDATE mg.outcomes o
+         SET revision = o.revision + 1, execution = 'failed', failure_reason = 'policy_recheck'
+       WHERE o.proposal_id = p_proposal_id;
+      RETURN NULL;
+    END IF;
   END IF;
   UPDATE mg.outcomes o
      SET revision = o.revision + 1, execution = 'writing', claimed_by = session_user, claimed_at = now()
@@ -575,51 +631,72 @@ AS $$
    ORDER BY p.id DESC
 $$;
 
--- Queues. Plain views owned by the owner; access is by GRANT only. Views whose column list changed are dropped
--- first, because CREATE OR REPLACE VIEW cannot remove or reorder columns.
+-- Queues. Plain views owned by the owner; access is by GRANT only. No view is ever dropped: CREATE OR REPLACE VIEW
+-- cannot remove, rename or reorder columns, so a column is only ever added, and at the end.
 --
--- The two views of the approver end with two columns that say where a proposal lands and whether its author can
--- read that place. Approving a proposal for a note its author cannot read tells the author, through written or
--- failed in its own list, that the note exists and, when it sent a base_hash, whether it guessed the content.
---   target_scope          : scope of the note at target_path in mg.notes; NULL when there is none (a new note, or
---                           one the sync has not copied yet).
---   consumer_reads_target : is the proposing role a member of that scope's marker role, asked as mg.can_read asks
---                           it; NULL when target_scope is NULL or the role no longer exists; false when the
---                           scope's marker role is missing (then nobody reads the scope).
+-- The two views of the approver say where a proposal lands and whether its author can read that place. Approving
+-- a proposal for a note its author cannot read tells the author, through written or failed in its own list, that
+-- the note exists and, when it sent a base_hash, whether it guessed the content.
+--   target_scope           : scope of the note at target_path in mg.notes; NULL when there is none (a new note,
+--                            or one the sync has not copied yet).
+--   consumer_reads_target  : is the proposing role a member of that scope's marker role, asked as mg.can_read
+--                            asks it; NULL when target_scope is NULL or the role no longer exists; false when the
+--                            scope's marker role is missing (then nobody reads the scope).
+--   target_folder_reserved : does the folder of the target hold a note with a scope other than 'public'; never
+--                            NULL. The question of mg.folder_reserved, which automatic approval asks: true is why
+--                            a proposal under an auto_approve prefix waits here, or failed with 'policy_recheck'.
 -- The note is found by its exact path. Paths in mg.notes are NFC and the writer writes to the NFC form of a
 -- target, so the target is compared in NFC. A target that differs from a note's path in letter case only matches
--- nothing here and shows NULL, like a new note: whether it is the same file depends on the vault's file system,
--- and the writer refuses it (other_spelling) when the path exists there only under the other spelling.
+-- nothing here and shows NULL in the first two columns, like a new note: whether it is the same file depends on
+-- the vault's file system, and the writer refuses it (other_spelling) when the path exists there only under the
+-- other spelling. The third column is the one that sees it: it compares folders, in NFC and lower case.
 -- Both roles are found with a join on pg_roles and handed to pg_has_role as oids. Given a name, pg_has_role raises
 -- for a role that does not exist (a consumer dropped after it proposed), and a guard in WHERE or in a join
 -- condition is no promise about what is evaluated first. Given oids it has nothing to raise about: it is strict, so
 -- a role that is not there gives NULL, whatever the planner does. The views run with the owner's privileges, so
 -- the approver needs nothing on mg.notes.
+-- The folder key is written out in the views, and is NOT a call to mg.folder_key: a function inside a view is
+-- executed with the privileges of whoever reads the view, and the approver holds EXECUTE on nothing but its three
+-- actions. The expression must stay the body of mg.folder_key, letter for letter; a test puts the same paths to
+-- the function and to the views.
 CREATE OR REPLACE VIEW mg.approval_queue WITH (security_barrier = true) AS
 SELECT p.id AS proposal_id, o.revision, p.created_at, p.consumer, p.target_path, p.body, p.source, p.base_hash,
        n.scope AS target_scope,  -- from here on added at the end: CREATE OR REPLACE VIEW allows nothing else
        CASE WHEN n.scope IS NOT NULL AND c.oid IS NOT NULL
-            THEN coalesce(pg_has_role(c.oid, g.oid, 'MEMBER'), false) END AS consumer_reads_target
+            THEN coalesce(pg_has_role(c.oid, g.oid, 'MEMBER'), false) END AS consumer_reads_target,
+       r.key IS NOT NULL AS target_folder_reserved
   FROM mg.proposals p
   JOIN mg.outcomes o ON o.proposal_id = p.id
   LEFT JOIN mg.notes n ON n.path = normalize(p.target_path, NFC)
   LEFT JOIN pg_catalog.pg_roles c ON c.rolname = p.consumer
   LEFT JOIN pg_catalog.pg_roles g ON g.rolname = 'mg_scope_' || n.scope
+  LEFT JOIN (SELECT DISTINCT lower(normalize(coalesce(substring(f.path from '^(.*)/'), ''), NFC)) AS key
+               FROM mg.notes f
+              WHERE f.scope IS DISTINCT FROM 'public') r
+         ON r.key = lower(normalize(coalesce(substring(p.target_path from '^(.*)/'), ''), NFC))
  WHERE o.decision = 'pending';
 
 -- Approved but not yet written: lets the approver reject a queued or failed write, requeue a failed one and
--- release a stale claim. The last two columns are those of mg.approval_queue, computed the same way.
+-- release a stale claim. target_scope and consumer_reads_target are those of mg.approval_queue, computed the same
+-- way; so is the last column. base_hash, source and created_at were added with it: an approver who decides about
+-- a failed write (one failed with 'policy_recheck' above all) needs what the approval queue shows.
 CREATE OR REPLACE VIEW mg.approved_unwritten WITH (security_barrier = true) AS
 SELECT p.id AS proposal_id, o.revision, o.execution, o.decided_by, o.decided_at, o.claimed_by, o.claimed_at,
        o.failure_reason, p.consumer, p.target_path, p.body,
        n.scope AS target_scope,
        CASE WHEN n.scope IS NOT NULL AND c.oid IS NOT NULL
-            THEN coalesce(pg_has_role(c.oid, g.oid, 'MEMBER'), false) END AS consumer_reads_target
+            THEN coalesce(pg_has_role(c.oid, g.oid, 'MEMBER'), false) END AS consumer_reads_target,
+       p.base_hash, p.source, p.created_at,  -- from here on added at the end, like the two above them
+       r.key IS NOT NULL AS target_folder_reserved
   FROM mg.proposals p
   JOIN mg.outcomes o ON o.proposal_id = p.id
   LEFT JOIN mg.notes n ON n.path = normalize(p.target_path, NFC)
   LEFT JOIN pg_catalog.pg_roles c ON c.rolname = p.consumer
   LEFT JOIN pg_catalog.pg_roles g ON g.rolname = 'mg_scope_' || n.scope
+  LEFT JOIN (SELECT DISTINCT lower(normalize(coalesce(substring(f.path from '^(.*)/'), ''), NFC)) AS key
+               FROM mg.notes f
+              WHERE f.scope IS DISTINCT FROM 'public') r
+         ON r.key = lower(normalize(coalesce(substring(p.target_path from '^(.*)/'), ''), NFC))
  WHERE o.decision = 'approved' AND o.execution IN ('queued', 'writing', 'failed');
 
 CREATE OR REPLACE VIEW mg.write_queue WITH (security_barrier = true) AS
@@ -641,7 +718,8 @@ REVOKE ALL ON mg.outcomes, mg.outcome_history, mg.approval_queue, mg.approved_un
   FROM PUBLIC, mg_reader, mg_sync, mg_proposer, mg_approver, mg_writer;
 REVOKE ALL ON SEQUENCE mg.outcome_history_id_seq
   FROM PUBLIC, mg_reader, mg_sync, mg_proposer, mg_approver, mg_writer;
-REVOKE ALL ON FUNCTION mg.public_only(text), mg.outcomes_birth(), mg.outcomes_transition(), mg.outcomes_log(),
+REVOKE ALL ON FUNCTION mg.public_only(text), mg.folder_reserved(text), mg.outcomes_birth(),
+  mg.outcomes_transition(), mg.outcomes_log(),
   mg.outcome_lock(bigint, integer), mg.decide(bigint, text, integer), mg.requeue(bigint, integer),
   mg.release_stale(bigint, integer), mg.claim(bigint, integer), mg.claimed_for_finish(bigint, integer, text),
   mg.mark_written(bigint, integer, text), mg.mark_failed(bigint, integer, text), mg.my_proposals(integer)

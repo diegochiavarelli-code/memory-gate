@@ -631,24 +631,33 @@ def test_public_only_is_false_in_every_doubt(db, login):
 
 
 def test_auto_approve_looks_at_where_the_text_lands(db):
-    """A proposer that reads only `public` is not enough: the note it appends to must not be a reserved one."""
+    """A proposer that reads only `public` is not enough: the folder its text lands in must hold no reserved note."""
     db.run("admin", AUTO_RULE)
     db.add_note("Journal/inbox/reserved.md", "A reserved note.", scope="journal")
     db.add_note("Journal/inbox/open.md", "A note everybody reads.")
+    db.add_note("Journal/inbox/shared/open.md", "A note everybody reads.")
     assert public_only(db, db.role("gate_bob")) is True
     assert born(db, "gate_bob", target="Journal/inbox/reserved.md") == WAITS  # an existing note of a reserved scope
-    assert born(db, "gate_bob", target="Journal/inbox/open.md") == BY_POLICY  # an existing public note
-    assert born(db, "gate_bob", target="Journal/inbox/new.md") == BY_POLICY  # no note: nothing to judge by
+    assert born(db, "gate_bob", target="Journal/inbox/open.md") == WAITS  # a public note beside it: the same folder
+    assert born(db, "gate_bob", target="Journal/inbox/new.md") == WAITS  # a new note in that folder
+    assert born(db, "gate_bob", target="Journal/inbox/shared/open.md") == BY_POLICY  # a folder of public notes
+    assert born(db, "gate_bob", target="Journal/inbox/shared/new.md") == BY_POLICY
+    assert born(db, "gate_bob", target="Journal/inbox/empty/new.md") == BY_POLICY  # no note there: nothing to judge by
     assert born(db, "proposer", target="Journal/inbox/reserved.md") == WAITS
-    pending = db.run("approver", "SELECT target_path, target_scope, consumer_reads_target FROM mg.approval_queue "
-                                 "ORDER BY proposal_id")
-    assert pending == [("Journal/inbox/reserved.md", "journal", False)] * 2  # exactly as under needs_approval
-    assert db.one("writer", "SELECT count(*) FROM mg.write_queue") == 2
-    # The note of the moment decides: the same target, once its note is public, is approved by the policy.
+    pending = db.run("approver", "SELECT target_path, target_scope, consumer_reads_target, target_folder_reserved "
+                                 "FROM mg.approval_queue ORDER BY proposal_id")
+    assert pending == [("Journal/inbox/reserved.md", "journal", False, True),
+                       ("Journal/inbox/open.md", "public", True, True),
+                       ("Journal/inbox/new.md", None, None, True),
+                       ("Journal/inbox/reserved.md", "journal", False, True)]
+    assert db.one("writer", "SELECT count(*) FROM mg.write_queue") == 3
+    # The notes of the moment decide: the same targets, once the folder holds public notes only, are approved by
+    # the policy, and a folder that gets a reserved note stops being one where it decides alone.
     db.run("admin", "UPDATE mg.notes SET scope = 'public' WHERE path = 'Journal/inbox/reserved.md'")
     assert born(db, "gate_bob", target="Journal/inbox/reserved.md") == BY_POLICY
-    db.run("admin", "UPDATE mg.notes SET scope = 'finance' WHERE path = 'Journal/inbox/open.md'")
-    assert born(db, "gate_bob", target="Journal/inbox/open.md") == WAITS
+    assert born(db, "gate_bob", target="Journal/inbox/new.md") == BY_POLICY
+    db.run("admin", "UPDATE mg.notes SET scope = 'finance' WHERE path = 'Journal/inbox/shared/open.md'")
+    assert born(db, "gate_bob", target="Journal/inbox/shared/new.md") == WAITS
 
 
 def test_the_landing_note_is_found_in_nfc_whatever_form_the_target_was_sent_in(db):
@@ -657,7 +666,250 @@ def test_the_landing_note_is_found_in_nfc_whatever_form_the_target_was_sent_in(d
     db.add_note(composed, "Coffee.", scope="finance")  # paths in mg.notes are NFC
     assert born(db, "gate_bob", target=decomposed) == WAITS
     assert born(db, "gate_bob", target=composed) == WAITS
-    assert born(db, "gate_bob", target="Journal/inbox/cafe.md") == BY_POLICY  # another name: another note
+    assert born(db, "gate_bob", target="Journal/inbox/cafe.md") == WAITS  # another name, the same folder
+    assert born(db, "gate_bob", target="Journal/inbox/other/cafe.md") == BY_POLICY  # another folder
+    # The folder itself in two Unicode forms is one folder.
+    db.add_note("Journal/inbox/caf" + chr(0xE9) + "/menu.md", "Menu.", scope="finance")
+    assert born(db, "gate_bob", target="Journal/inbox/cafe" + chr(0x301) + "/new.md") == WAITS
+    assert born(db, "gate_bob", target="Journal/inbox/cafe/new.md") == BY_POLICY  # not the same letters
+
+
+def test_another_letter_case_of_a_reserved_note_waits_for_a_person(db):
+    """The exact-path question let it through: mg.notes has no row for `journal/INBOX/Reserved.md`, so it looked
+    like a new note. On a file system that folds case it IS the reserved note; the writer refuses it there, but
+    nobody had read the text before it reached the writer."""
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES ('journal/inbox/', 'auto_approve')")
+    db.add_note("Journal/Inbox/Reserved.md", "A reserved note.", scope="journal")
+    for target in ("journal/INBOX/reserved.md", "JOURNAL/inbox/RESERVED.MD", "Journal/Inbox/Reserved.md",
+                   "journal/inbox/Reserved.md"):
+        assert db.one("admin", "SELECT mg.category(%s)", (target,)) == "auto_approve"
+        assert born(db, "gate_bob", target=target) == WAITS, target
+    assert db.run("approver", "SELECT DISTINCT target_folder_reserved FROM mg.approval_queue") == [(True,)]
+    # Three of the four match no row by their exact path: the two older columns show them like a new note.
+    assert db.one("approver", "SELECT count(*) FROM mg.approval_queue WHERE target_scope IS NULL") == 3
+
+
+def test_a_new_note_in_a_folder_that_holds_a_reserved_note_waits_for_a_person(db):
+    """The scope map gives a note its scope by its folder: a new note beside reserved ones will most likely be
+    reserved too, and the exact-path question had nothing to say about a note that does not exist yet."""
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES ('Journal/', 'auto_approve')")
+    db.add_note("Journal/day-one.md", "Dear journal.", scope="journal")
+    db.add_note("Journal/log/open.md", "A public log.")
+    assert born(db, "gate_bob", target="Journal/day-two.md") == WAITS
+    assert born(db, "gate_bob", target="journal/Day-Two.md") == WAITS
+    # Only the folder itself is asked, not the ones below or above it (the limit the schema states).
+    assert born(db, "gate_bob", target="Journal/log/new.md") == BY_POLICY
+    assert born(db, "gate_bob", target="Journal/log/deeper/new.md") == BY_POLICY
+    # The root of the vault is a folder like any other: one reserved note there, and nothing is approved into it.
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES ('Top.md', 'auto_approve')")
+    assert born(db, "gate_bob", target="Top.md") == BY_POLICY
+    db.add_note("private.md", "At the root.", scope="finance")
+    assert born(db, "gate_bob", target="Top.md") == WAITS
+
+
+def test_a_folder_of_public_notes_is_approved_by_the_policy(db):
+    db.run("admin", AUTO_RULE)
+    db.add_note("Journal/inbox/one.md", "One.")
+    db.add_note("Journal/inbox/two.md", "Two.")
+    db.add_note("Journal/elsewhere/reserved.md", "Reserved, in another folder.", scope="journal")
+    db.add_note("Journal/inbox-private/reserved.md", "Reserved, in a folder whose name only starts the same.",
+                scope="journal")
+    assert born(db, "gate_bob", target="Journal/inbox/one.md") == BY_POLICY  # an existing public note
+    assert born(db, "gate_bob", target="Journal/inbox/three.md") == BY_POLICY  # a new one beside them
+    assert born(db, "proposer", target="journal/INBOX/Three.md") == BY_POLICY  # in any spelling of the folder
+    assert db.run("approver", "SELECT proposal_id FROM mg.approval_queue") == []
+    assert db.run("approver", "SELECT DISTINCT target_folder_reserved FROM mg.approved_unwritten") == [(False,)]
+
+
+# ------------------------------------------------------- the folder is asked again when the writer claims the item
+
+RECHECK = "policy_recheck"
+
+
+def outcome(db, pid):
+    return db.run("admin", "SELECT decision, execution, revision, decided_by, claimed_by, failure_reason "
+                           "FROM mg.outcomes WHERE proposal_id = %s", (pid,))[0]
+
+
+def test_claim_fails_what_the_policy_approved_when_its_folder_got_a_reserved_note(db, raises_pg):
+    """The answer at birth is a photograph, and the item may wait in the queue. Between the two the sync copies a
+    reserved note into the folder: the writer is not handed the item. It goes to approved/failed in the same call,
+    for the approver, and the call returns NULL. An item a person approved is not asked: that person saw it."""
+    db.run("admin", AUTO_RULE)
+    by_policy = propose(db, target="Journal/inbox/idea.md", who="gate_bob")
+    by_person = propose(db, target="Journal/inbox/note.md", who="gate_alice")  # reads `finance`: it waited
+    untouched = propose(db, target="Journal/inbox/quiet/idea.md", who="gate_bob")
+    assert outcome(db, by_policy)[:4] == ("approved", "queued", 1, "policy")
+    assert outcome(db, untouched)[:4] == ("approved", "queued", 1, "policy")
+    assert decide(db, by_person, "approved", 1) == 2
+
+    db.add_note("journal/INBOX/reserved.md", "Copied by the sync a moment later.", scope="journal")
+
+    writer, bob = db.role("writer"), db.role("gate_bob")
+    assert claim(db, by_policy, 1) is None
+    assert outcome(db, by_policy) == ("approved", "failed", 3, "policy", writer, RECHECK)
+    assert history(db, by_policy) == [(1, "approved", "queued", bob), (2, "approved", "writing", writer),
+                                      (3, "approved", "failed", writer)]
+    # The writer holds nothing: no claim to resume, and nothing it can mark.
+    assert db.run("writer", "SELECT proposal_id FROM mg.my_claims") == []
+    assert sorted(r[0] for r in db.run("writer", "SELECT proposal_id FROM mg.write_queue")) == [by_person, untouched]
+    with raises_pg(REVISION_CONFLICT):
+        mark_written(db, by_policy, None)
+    with raises_pg(REVISION_CONFLICT):
+        mark_failed(db, by_policy, None)
+    for rev in (2, 3):
+        with raises_pg(REVISION_CONFLICT if rev == 2 else NOT_ALLOWED):
+            mark_written(db, by_policy, rev)
+    with raises_pg(NOT_ALLOWED):
+        claim(db, by_policy, 3)
+    assert outcome(db, by_policy) == ("approved", "failed", 3, "policy", writer, RECHECK)
+    # The approver sees why.
+    assert db.run("approver", "SELECT proposal_id, execution, decided_by, failure_reason, target_folder_reserved "
+                              "FROM mg.approved_unwritten ORDER BY proposal_id") == [
+        (by_policy, "failed", "policy", RECHECK, True), (by_person, "queued", db.role("approver"), None, True),
+        (untouched, "queued", "policy", None, False)]
+    # What a person approved is handed over, reserved note or not; so is what the policy approved elsewhere.
+    assert claim(db, by_person, 2) == 3 and state(db, by_person) == ("approved", "writing", 3)
+    assert claim(db, untouched, 1) == 2 and state(db, untouched) == ("approved", "writing", 2)
+
+
+def test_after_a_requeue_the_item_is_claimable_and_is_not_asked_again(db):
+    db.run("admin", AUTO_RULE)
+    pid = propose(db, target="Journal/inbox/idea.md", who="gate_bob")
+    db.add_note("Journal/inbox/reserved.md", "Reserved.", scope="journal")
+    assert claim(db, pid, 1) is None
+    # The approver has read the text and the column, and sends it back: now it is a person's decision.
+    assert requeue(db, pid, 3) == 4
+    assert outcome(db, pid) == ("approved", "queued", 4, "policy", None, None)
+    assert db.run("writer", "SELECT proposal_id, revision FROM mg.write_queue") == [(pid, 4)]
+    assert claim(db, pid, 4) == 5
+    assert outcome(db, pid) == ("approved", "writing", 5, "policy", db.role("writer"), None)
+    assert mark_written(db, pid, 5) == 6
+    assert [row[:3] for row in history(db, pid)] == [
+        (1, "approved", "queued"), (2, "approved", "writing"), (3, "approved", "failed"), (4, "approved", "queued"),
+        (5, "approved", "writing"), (6, "approved", "written")]
+    # Nothing returned to pending on the way, and the other way out of failed is still there.
+    other = propose(db, target="Journal/inbox/quiet/idea.md", who="gate_bob")
+    db.add_note("Journal/inbox/quiet/reserved.md", "Reserved.", scope="finance")
+    assert claim(db, other, 1) is None
+    assert decide(db, other, "rejected", 3) == 4 and state(db, other) == ("rejected", "none", 4)
+    assert db.one("admin", "SELECT count(*) FROM mg.outcome_history WHERE decision = 'pending'") == 0
+
+
+def test_claim_hands_over_what_the_policy_approved_when_the_folder_is_still_public(db):
+    db.run("admin", AUTO_RULE)
+    pid = propose(db, target="Journal/inbox/idea.md", who="gate_bob")
+    db.add_note("Journal/inbox/open.md", "Public, copied later.")
+    db.add_note("Journal/day-one.md", "Reserved, in the folder above.", scope="journal")
+    db.add_note("Journal/inbox/deeper/reserved.md", "Reserved, in a folder below.", scope="journal")
+    assert claim(db, pid, 1) == 2
+    assert outcome(db, pid) == ("approved", "writing", 2, "policy", db.role("writer"), None)
+
+
+def test_of_two_claims_of_an_item_the_recheck_fails_only_one_does_it(db, raises_pg):
+    db.run("admin", AUTO_RULE)
+    pid = propose(db, target="Journal/inbox/idea.md", who="gate_bob")
+    db.add_note("Journal/inbox/reserved.md", "Reserved.", scope="journal")
+    assert claim(db, pid, 1, who="writer2") is None
+    with raises_pg(REVISION_CONFLICT):
+        claim(db, pid, 1, who="writer")
+    assert outcome(db, pid)[4:] == (db.role("writer2"), RECHECK)
+    assert db.one("admin", "SELECT count(*) FROM mg.outcome_history WHERE proposal_id = %s", (pid,)) == 3
+
+
+# ------------------------------------------------------------------------------- mg.folder_key and its index
+
+FOLDER_KEYS = [
+    ("Journal/inbox/idea.md", "journal/inbox"),
+    ("journal/INBOX/Idea.MD", "journal/inbox"),
+    ("Top.md", ""),  # the root of the vault
+    ("A/b.md", "a"),
+    ("A/B/C/d.md", "a/b/c"),
+    ("Caf" + chr(0xE9) + "/menu.md", "caf" + chr(0xE9)),
+    ("Cafe" + chr(0x301) + "/menu.md", "caf" + chr(0xE9)),  # NFC first, then lower case
+    ("Inbox /x.md", "inbox "),  # nothing is trimmed: another name is another folder
+    ("a/b/", "a/b"),  # not a path of a note; everything before the last slash all the same
+]
+
+
+def test_the_folder_key_is_everything_before_the_last_slash_in_nfc_and_lower_case(db):
+    for path, key in FOLDER_KEYS:
+        assert db.one("admin", "SELECT mg.folder_key(%s)", (path,)) == key, path
+    assert db.one("admin", "SELECT mg.folder_key(NULL)") == ""
+    # Immutable (an index is built on it), an invoker function with the path of every function of the schema.
+    assert db.run("admin", "SELECT prosecdef, provolatile::text, proconfig FROM pg_proc WHERE oid = "
+                           "'mg.folder_key(text)'::regprocedure") == [
+        (False, "i", ["search_path=pg_catalog, mg, pg_temp"])]
+    assert db.one("admin", "SELECT indexdef FROM pg_indexes WHERE schemaname = 'mg' AND indexname = "
+                           "'notes_folder_key_idx'").endswith("USING btree (mg.folder_key(path))")
+
+
+def test_the_folder_key_folds_letter_case_only_as_far_as_the_database_does(db_c):
+    """The limit of mg.category, and of every lower() in these files: in a database whose locale is C only ASCII
+    letters are folded. There a folder written with another case of a letter outside ASCII is another folder to
+    this rule (to the vault's file system it may be the same one). ASCII letters are folded everywhere."""
+    db = db_c
+    upper, lower = "CAF" + chr(0xC9), "caf" + chr(0xE9)
+    assert db.one("admin", "SELECT mg.folder_key(%s)", (f"{upper}/Menu.md",)) == "caf" + chr(0xC9)
+    assert db.one("admin", "SELECT mg.folder_key(%s)", ("JOURNAL/Inbox/x.md",)) == "journal/inbox"
+    db.add_note(f"{lower}/menu.md", "Reserved.", scope="finance")
+    assert db.one("admin", "SELECT mg.folder_reserved(%s)", (f"Caf{chr(0xE9)}/new.md",)) is True
+    assert db.one("admin", "SELECT mg.folder_reserved(%s)", (f"{upper}/new.md",)) is False  # the limit
+
+
+def test_folder_key_is_for_the_owner_and_the_sync_and_folder_reserved_for_the_owner_alone(db, raises_pg):
+    """A consumer gains nothing. The sync holds EXECUTE on mg.folder_key because the index on mg.notes has it
+    evaluated for every row written, as the role that writes the row, and the sync holds INSERT and UPDATE there."""
+    for signature, holders in (("mg.folder_key(text)", {"sync"}), ("mg.folder_reserved(text)", set())):
+        assert db.one("admin", "SELECT has_function_privilege('public', %s, 'EXECUTE')", (signature,)) is False
+        for who in ("proposer", "gate_alice", "gate_bob", "bob", "approver", "writer", "sync"):
+            held = db.one("admin", "SELECT has_function_privilege(%s, %s, 'EXECUTE')", (db.role(who), signature))
+            assert held is (who in holders), (signature, who)
+            if who not in holders:
+                with raises_pg(INSUFFICIENT_PRIVILEGE):
+                    db.run(who, f"SELECT {signature.split('(')[0]}('Journal/day-one.md')")
+    assert db.run("admin", "SELECT prosecdef, provolatile::text, proconfig FROM pg_proc WHERE oid = "
+                           "'mg.folder_reserved(text)'::regprocedure") == [
+        (False, "s", ["search_path=pg_catalog, mg, pg_temp"])]
+    # What the grant is for: a row the sync writes itself, without mg.upsert_note.
+    db.run("sync", "INSERT INTO mg.notes (path, scope, title, content) VALUES ('Journal/a.md', 'journal', 'A', 'a')")
+    db.run("sync", "UPDATE mg.notes SET path = 'Journal/b.md' WHERE path = 'Journal/a.md'")
+    db.run("admin", "REVOKE EXECUTE ON FUNCTION mg.folder_key(text) FROM mg_sync")
+    try:
+        with raises_pg(INSUFFICIENT_PRIVILEGE):
+            db.run("sync", "INSERT INTO mg.notes (path, scope, title, content) VALUES ('Journal/c.md', 'journal', "
+                           "'C', 'c')")
+        assert db.one("sync", "SELECT mg.upsert_note('Journal/d.md', 'journal', 'D', 'd', now())") == "inserted"
+    finally:
+        db.apply_schema()
+    db.run("sync", "INSERT INTO mg.notes (path, scope, title, content) VALUES ('Journal/c.md', 'journal', 'C', 'c')")
+
+
+def test_the_views_answer_about_the_folder_as_the_function_does(db):
+    """The approver's views cannot call mg.folder_key (a function in a view runs with the privileges of whoever
+    reads the view), so they carry its body written out. Here the same targets are put to both."""
+    notes = ["Journal/Inbox/reserved.md", "Caf" + chr(0xE9) + "/menu.md", "private.md", "Deep/er/still/x.md"]
+    for i, path in enumerate(notes):
+        db.add_note(path, "Reserved.", scope=("journal", "finance")[i % 2])
+    db.add_note("Open/a.md", "Public.")
+    targets = ["journal/INBOX/new.md", "Journal/Inbox/reserved.md", "Journal/new.md", "Journal/Inbox/deeper/new.md",
+               "Cafe" + chr(0x301) + "/new.md", "CAFE" + chr(0x301) + "/x.md", "Cafe/new.md", "Top.md", "PRIVATE.md",
+               "Open/a.md", "open/B.md", "Deep/er/still/y.md", "deep/ER/Still/y.md", "Deep/er/y.md", "Deep/y.md"]
+    ids = [propose(db, target=target, who="gate_alice") for target in targets]
+    by_function = [db.one("admin", "SELECT mg.folder_reserved(%s)", (target,)) for target in targets]
+    assert by_function == [True, True, False, False, True, True, False, True, True, False, False, True, True, False,
+                           False]
+    in_view = "SELECT target_folder_reserved FROM mg.{} WHERE proposal_id = ANY(%s) ORDER BY proposal_id"
+    assert [r[0] for r in db.run("approver", in_view.format("approval_queue"), (ids,))] == by_function
+    for pid in ids:
+        decide(db, pid, "approved", 1)
+    assert [r[0] for r in db.run("approver", in_view.format("approved_unwritten"), (ids,))] == by_function
+    # One row per proposal, however many reserved notes its folder holds.
+    db.add_note("Journal/Inbox/second.md", "Reserved too.", scope="finance")
+    assert db.one("approver", "SELECT count(*) FROM mg.approved_unwritten") == len(ids)
+    # The keys of the notes, as the index holds them, are the function's.
+    assert db.one("admin", "SELECT bool_and(mg.folder_key(path) = lower(normalize(coalesce(substring(path from "
+                           "'^(.*)/'), ''), NFC))) FROM mg.notes") is True
 
 
 def test_an_insert_that_does_not_come_through_propose_is_refused_not_approved(db, login, raises_pg):
@@ -738,10 +990,15 @@ def test_the_target_note_is_found_by_its_exact_path_compared_in_nfc(notes):
         ("finance/BUDGET.md", (None, None)),  # another letter case: no row, shown like a new note
         ("projects/roadmap.md", (None, None)),
         ("Projects/roadmap.md", ("public", True)),
+        ("Elsewhere/new.md", (None, None)),
     ]
     ids = [propose(db, target=target, who="gate_bob") for target, _ in cases]
     assert db.run("approver", LANDING.format("approval_queue")) == [
         (pid, *landing) for pid, (_, landing) in zip(ids, cases)]
+    # The third column is the one that sees the other letter case: it compares folders, in NFC and lower case.
+    # `Finance/` and `Projects/` both hold a note of the scope finance; `Elsewhere/` holds nothing.
+    assert [r[0] for r in db.run("approver", "SELECT target_folder_reserved FROM mg.approval_queue "
+                                             "ORDER BY proposal_id")] == [True, True, True, True, True, False]
 
 
 def test_a_proposer_dropped_after_proposing_shows_as_unknown_and_raises_nothing(notes, login):
@@ -788,8 +1045,12 @@ def test_the_two_columns_are_the_last_ones_and_need_no_privilege_on_the_notes(no
     for view in QUEUE_VIEWS:
         columns = db.run("admin", "SELECT attname, atttypid::regtype::text FROM pg_attribute "
                                   "WHERE attrelid = %s::regclass AND attnum > 0 ORDER BY attnum", (f"mg.{view}",))
-        assert [name for name, _ in columns[:-2]] == before[view]
-        assert columns[-2:] == [("target_scope", "text"), ("consumer_reads_target", "boolean")]
+        added = [("target_scope", "text"), ("consumer_reads_target", "boolean")]
+        if view == "approved_unwritten":  # what the approval queue shows, for whoever decides about a failed write
+            added += [("base_hash", "text"), ("source", "text"), ("created_at", "timestamp with time zone")]
+        added.append(("target_folder_reserved", "boolean"))
+        assert [name for name, _ in columns[:-len(added)]] == before[view]
+        assert columns[-len(added):] == added
         assert db.one("admin", "SELECT reloptions FROM pg_class WHERE oid = %s::regclass", (f"mg.{view}",)) == [
             "security_barrier=true"]
     approver = db.role("approver")
@@ -822,3 +1083,43 @@ def test_the_wider_views_replace_those_of_an_earlier_schema_in_place(notes):
     db.apply_schema()
     assert db.run("approver", LANDING.format("approval_queue")) == [(first, "finance", False)]
     assert db.run("approver", LANDING.format("approved_unwritten")) == [(second, "public", True)]
+
+
+def test_the_views_of_the_release_before_get_their_new_columns_in_place(notes):
+    """An upgrade from the views that ended with the two columns: the new ones are added after them, nothing is
+    dropped, the grants stay, and a query written for the old column order still reads the same columns."""
+    db = notes
+    landing = """
+               n.scope AS target_scope,
+               CASE WHEN n.scope IS NOT NULL AND c.oid IS NOT NULL
+                    THEN coalesce(pg_has_role(c.oid, g.oid, 'MEMBER'), false) END AS consumer_reads_target
+          FROM mg.proposals p
+          JOIN mg.outcomes o ON o.proposal_id = p.id
+          LEFT JOIN mg.notes n ON n.path = normalize(p.target_path, NFC)
+          LEFT JOIN pg_catalog.pg_roles c ON c.rolname = p.consumer
+          LEFT JOIN pg_catalog.pg_roles g ON g.rolname = 'mg_scope_' || n.scope"""
+    db.run("admin", f"""
+        DROP VIEW mg.approval_queue, mg.approved_unwritten;
+        CREATE VIEW mg.approval_queue WITH (security_barrier = true) AS
+        SELECT p.id AS proposal_id, o.revision, p.created_at, p.consumer, p.target_path, p.body, p.source,
+               p.base_hash, {landing}
+         WHERE o.decision = 'pending';
+        CREATE VIEW mg.approved_unwritten WITH (security_barrier = true) AS
+        SELECT p.id AS proposal_id, o.revision, o.execution, o.decided_by, o.decided_at, o.claimed_by, o.claimed_at,
+               o.failure_reason, p.consumer, p.target_path, p.body, {landing}
+         WHERE o.decision = 'approved' AND o.execution IN ('queued', 'writing', 'failed');
+        GRANT SELECT ON mg.approval_queue, mg.approved_unwritten TO mg_approver;
+    """)
+    first, second = propose(db, target="Finance/new.md", who="gate_bob"), propose(db, who="gate_bob")
+    decide(db, second, "approved", 1)
+    old_rows = {view: db.run("approver", f"SELECT * FROM mg.{view}") for view in QUEUE_VIEWS}
+    assert [len(old_rows[view][0]) for view in QUEUE_VIEWS] == [10, 13]
+    oids = db.run("admin", "SELECT oid FROM pg_class WHERE relname = ANY(%s) ORDER BY relname", (list(QUEUE_VIEWS),))
+    db.apply_schema()
+    assert db.run("admin", "SELECT oid FROM pg_class WHERE relname = ANY(%s) ORDER BY relname",
+                  (list(QUEUE_VIEWS),)) == oids  # replaced in place, not dropped
+    new_rows = {view: db.run("approver", f"SELECT * FROM mg.{view}") for view in QUEUE_VIEWS}
+    assert new_rows["approval_queue"] == [old_rows["approval_queue"][0] + (True,)]  # Finance/ holds the budget
+    assert new_rows["approved_unwritten"][0][:13] == old_rows["approved_unwritten"][0]
+    assert new_rows["approved_unwritten"][0][13:15] == (None, None)  # base_hash, source
+    assert new_rows["approved_unwritten"][0][16] is False  # Projects/ holds public notes only

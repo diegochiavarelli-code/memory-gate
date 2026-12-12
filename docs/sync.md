@@ -16,12 +16,18 @@ cron, a systemd timer or a file watcher. The folder is the source of truth; the 
 
 The role is vetted before anything is read. It is refused when it cannot use `mg_sync`, and when it is, or is a
 member of, anything more: a superuser or another privileged attribute, another `mg_*` role (a tool's group, a
-reader with scopes), a predefined `pg_*` role, the owner of schema `mg`. Memberships that are not inherited
-count. Two runs on the same database do not
-overlap: the second one is refused ("another sync is running on this database").
+reader with scopes), a predefined `pg_*` role, the owner of schema `mg`, a membership held with the admin option,
+the right to set `session_replication_role`; so is the group `mg_sync` itself given LOGIN, and a session in which
+triggers do not fire. Memberships that are not inherited count. The session runs with `search_path=pg_catalog`.
+Two runs on the same database do not overlap: the second one is refused ("another sync is running on this
+database"). The scopes file is read again once the run holds that lock (log line `scope map read again under the
+lock`): the rules applied are those of the moment the run starts copying, not those it read at start-up while
+another run still held the lock.
 
 `mg_sync` can write notes but cannot read their text back. It reads only the key columns (`path`, `scope`,
-`content_hash`, `modified_at`, `synced_at`).
+`content_hash`, `modified_at`, `synced_at`), and may call `mg.folder_key`, which the folder index uses. The text
+it sends travels in its own statements, which another session of the same role sees in `pg_stat_activity`
+(Y9 in the [threat model](threat-model.md#known-limitations)).
 
 ## The scopes file
 

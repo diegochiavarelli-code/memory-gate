@@ -21,6 +21,10 @@ MAX_SOURCE = 1000
 MAX_IDEMPOTENCY_KEY = 200
 
 _CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+# The bidirectional controls: marks (U+200E, U+200F, U+061C), embeddings and overrides (U+202A to U+202E), isolates
+# (U+2066 to U+2069). Refused in a target path by this module when a proposal is filed and by the writer when it is
+# applied (one list for both).
+BIDI_CONTROLS = frozenset("\u200e\u200f\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 # The writer marks the blocks it appends with this string (memory_gate/writer.py); a text that contains it could
 # fake a block, so it is refused here and again by the writer, also when it is spelled with look-alikes (see
 # marker_form).
@@ -495,12 +499,21 @@ def check_target_path(path: str) -> str:
 
 
 def check_note_target(path: str) -> str:
-    """The two rules the writer applies to every target, on top of the shape: a note is a .md file, and no segment
-    is hidden. A proposal the writer would always refuse is refused when it is filed, before it takes a person's
-    time (the writer still checks both)."""
+    """The three rules the writer applies to every target, on top of the shape: a note is a .md file, no segment
+    is hidden, and the path holds no bidirectional control character (BIDI_CONTROLS: a name that reads in another
+    order than it is stored). A proposal the writer would always refuse is refused when it is filed, before it
+    takes a person's time (the writer still checks all three).
+
+    The bidi rule is here and not in check_target_path: that one is the shape the proposals table enforces, and
+    the sync reads notes by it. The table does not refuse these characters, so a proposal filed past this server
+    still reaches the writer, which refuses it (bad_path). Zero-width and tag characters in a path are not refused
+    by either side: the review tool shows them as escapes."""
     if any(segment.startswith(".") for segment in path.split("/")):
         raise ProposalRejected("target_path has a segment that starts with '.' (hidden files and folders such as "
                                "'.git' or '.obsidian' are not notes)")
+    if any(ch in BIDI_CONTROLS for ch in path):
+        raise ProposalRejected("target_path contains a bidirectional control character (such as U+202E): the name "
+                               "would read in another order than it is stored")
     if not path.lower().endswith(".md"):
         raise ProposalRejected("target_path must be a Markdown note: a path that ends in '.md'")
     return path

@@ -152,12 +152,14 @@ services:
         condition: service_completed_successfully
 
   # The one writer: memory-gate-writer as demo_writer (member of mg_writer only), on the vault copy. The copy is a
-  # git work tree, so every write is a commit of that one note.
+  # git work tree, so every write is a commit of that one note. `--git` says so in so many words: if git could
+  # not be used in the container, the run would be refused instead of writing without commits. (Arguments given
+  # to `run --rm writer ...` replace it; the writer then asks git itself, and still refuses when git cannot say.)
   writer:
     <<: *tools-image
     profiles: ["tools"]
     entrypoint: ["memory-gate-writer"]
-    command: []
+    command: ["--git"]
     environment:
       MG_WRITER_DSN: postgresql://demo_writer:${MG_DEMO_WRITER_PASSWORD:?run demo/setup.sh first}@db:5432/memorygate
       MG_VAULT_DIR: /vault

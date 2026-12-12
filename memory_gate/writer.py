@@ -44,9 +44,13 @@ Checks, each one a failure with a reason code (the reason is visible to the appr
                               line differs
     target_uncommitted        (git) the note differs from the last commit: changed, not tracked yet, in the
                               commit and missing from the folder, or renamed (git has the note, or a folder on the
-                              way to it, under another letter case than the folder has)
-    git_failed                (git) the commit could not be made, the branch moved meanwhile, or git holds the
-                              path under another spelling by then: the note is restored
+                              way to it, under another letter case than the folder has). The note's bytes are
+                              compared with the commit by the writer itself, so a path that `git status` is told
+                              not to look at (skip-worktree, assume-unchanged, a sparse checkout) is not taken
+                              for unchanged
+    git_failed                (git) the commit could not be made, the branch moved or HEAD was switched to
+                              another branch meanwhile, or git holds the path under another spelling by then: the
+                              note is restored
     io_error                  the file system refused (the errno name is in the reason)
 
 Writes are atomic: a hidden temporary file in the same folder, fsync, then rename over the note (an existing note
@@ -59,20 +63,28 @@ Writers on the same vault and machine are serialised with flock on the vault fol
 
 Crash recovery: if a note already holds the exact block of the item (marker, the header line the writer writes for
 this proposal and this consumer, whatever its date, and the same text), nothing is written again and the item is
-marked written. This covers a crash between the write and mark_written.
+marked written. This covers a crash between the write and mark_written. With git, a crash between the commit and
+the update of the index is covered too: the next run finds the block committed, puts the index entry of that one
+note right and records the commit.
 
-Git (on with --git, off with --no-git, by default on when the vault is inside a git work tree): each write is
-committed alone, and the commit is built from the bytes the writer wrote, not from what the note's file holds a
-moment later: `git hash-object` of those bytes, a tree made in a temporary index from the commit the checks saw,
-`git commit-tree`, then `git update-ref`, which moves the branch only if it is still at that commit. The work
-tree's own index is brought in step for that one path at the very end. Hooks disabled, author and committer
-"Memory Gate writer <writer@memory-gate.invalid>", message "memory-gate: proposal ID from CONSUMER". written_ref is
-the commit id; without git it is "sha256:<hash of the new file>". The run refuses to start (exit 2) when the work
-tree has staged changes other than the notes of this writer's own unfinished claims.
+Git (on with --git, off with --no-git; pass --git for a vault under git): each write is committed alone, and the
+commit is built from the bytes the writer wrote, not from what the note's file holds a moment later:
+`git hash-object` of those bytes, a tree made in a temporary index from the commit the checks saw,
+`git commit-tree`, then `git update-ref`, which moves the branch only if it is still at that commit. Right before
+it the writer looks once more whether HEAD still names the branch it named at the start and whether the claim is
+still its own. The work tree's own index is brought in step for that one path at the very end. Hooks disabled,
+author and committer "Memory Gate writer <writer@memory-gate.invalid>", message
+"memory-gate: proposal ID from CONSUMER". written_ref is the commit id; without git it is
+"sha256:<hash of the new file>". The run refuses to start (exit 2) when the work tree has staged changes other than
+the notes of this writer's own unfinished claims.
+With neither option, git is used when the vault is inside a git work tree. When git cannot say (it is missing, it
+fails, it times out, it refuses the folder's owner) and the vault folder or a folder above it has a `.git` entry,
+the run refuses to start (exit 2) instead of writing without commits.
 
 Log: counts and proposal ids at INFO; paths at DEBUG only; never the text of a proposal or of a note.
-Exit codes: 0 every item was written or marked failed; 1 something could not be finished (database error, or a
-mark_written refused after the vault was changed: see the log); 2 configuration refused.
+Exit codes: 0 every item was written or marked failed; 1 something could not be finished (database error, a
+mark_written refused after the vault was changed, or a git that could not say whether a commit was made: see the
+log); 2 configuration refused.
 """
 
 from __future__ import annotations
@@ -106,7 +118,7 @@ import psycopg2.extras
 from .roles import RoleRefused, connect, db_error, vet_role
 from .sync import note_path
 from .terminal import neutralise
-from .validation import RESERVED_MARKER
+from .validation import BIDI_CONTROLS, RESERVED_MARKER
 from .validation import contains_block_heading as _contains_block_heading
 from .validation import contains_marker as _contains_marker
 
@@ -140,7 +152,7 @@ INDEX_RETRY_SECONDS = 0.3
 
 # Lost claims: another writer took the item, or the approver changed it, between the queue read and the claim.
 _LOST = {"MG409", "MG422", "MG423", "MG404"}
-_BIDI = frozenset("\u200e\u200f\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_BIDI = BIDI_CONTROLS  # refused in a target path here and, when a proposal is filed, by validation
 _NO_HARDLINK = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOTSUP, errno.EOPNOTSUPP}
 _REASONS = {
     "bad_path": "the target path is not a plain relative path inside the vault",
@@ -190,6 +202,19 @@ class VaultBusy(Exception):
 
 class _Changed(Exception):
     """The note changed between the read and the rename."""
+
+
+class _Lost(Exception):
+    """The claim is no longer ours (released as stale or taken over). Asked right before the write, before a commit
+    made for a block found in place, and once more right before the branch is moved. Nothing was committed, and a
+    note this run had already written was taken back (Vault.apply)."""
+
+
+class _CommitUnknown(Exception):
+    """git failed while moving the branch, and failed again when asked where the branch is: whether the commit was
+    made is not known. Not a GitError on purpose: what answers a GitError (the note put back, the item marked
+    failed) is right only when no commit was made. The note is left as written and the claim open; the next run
+    finds the block in place and finishes the item either way (see Vault._ref_for_existing)."""
 
 
 # ------------------------------------------------------------------------------------------------- block format
@@ -604,6 +629,7 @@ class Git:
         self.executable = executable
         self._prefix: str | None = None
         self._ignorecase: bool | None = None
+        self._last_tracked: tuple[tuple[str, str], tuple[str, str] | None] | None = None
 
     def run(self, *args: str, check: bool = True, env: Mapping[str, str] | None = None,
             stdin: bytes | None = None) -> subprocess.CompletedProcess:
@@ -622,6 +648,9 @@ class Git:
 
     @staticmethod
     def detect(vault: Path, executable: str = "git") -> bool:
+        """Whether git itself says that the vault is inside a work tree. False is also the answer when git could
+        not be asked (not installed, an error, a timeout, a work tree owned by someone else that git refuses):
+        the caller that takes False for "write without commits" looks for a `.git` entry first (_use_git)."""
         if shutil.which(executable) is None:
             return False
         try:
@@ -738,23 +767,73 @@ class Git:
         return self._another_spelling(self.prefix() + rel, held)
 
     def parent(self) -> str | None:
-        """The commit HEAD is at now: the one the next commit is built on. None in a repository without a commit."""
-        proc = self.run("rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
-        return self._object_id(proc) if proc.returncode == 0 else None
+        """The commit HEAD is at now: the one the next commit is built on. None in a repository without a commit.
 
-    def _tracked_mode(self, commit: str, path: str) -> str | None:
-        """The mode the repository path has in `commit` (100644 or 100755), None when the commit has no such path.
-        Anything else there (a folder, a symbolic link, a submodule) is not a note to write over."""
+        `rev-parse --verify -q` exits with 1 when HEAD names no commit. Any other failure (a repository that cannot
+        be read, a git that was killed) is raised and not answered with None: "no commit yet" and "git could not
+        say" must not look the same to the code that asks whether the branch moved (commit)."""
+        proc = self.run("rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
+        if proc.returncode == 0:
+            return self._object_id(proc)
+        if proc.returncode != 1:
+            raise GitError(f"git rev-parse failed with exit code {proc.returncode}")
+        return None
+
+    def branch(self) -> str:
+        """What HEAD names: the full name of a branch ("refs/heads/main"), or "detached" when HEAD holds a commit
+        id itself. Read with the parent, and read again right before the branch is moved (commit)."""
+        proc = self.run("symbolic-ref", "-q", "HEAD", check=False)
+        if proc.returncode == 1:  # with -q: HEAD is not a symbolic reference
+            return "detached"
+        if proc.returncode != 0:
+            raise GitError(f"git symbolic-ref failed with exit code {proc.returncode}")
+        name = proc.stdout.decode("utf-8", "surrogateescape").removesuffix("\n")
+        if not name.startswith("refs/"):
+            raise GitError("git did not answer with the name of a reference")
+        return name
+
+    def _tracked(self, commit: str, path: str) -> tuple[str, str] | None:
+        """(mode, blob id) of the repository path in `commit`, None when the commit has no such path. Anything but
+        a regular file there (a folder, a symbolic link, a submodule) is not a note to write over.
+
+        The last answer is kept: a commit never changes, and one write asks twice about the same path of the same
+        commit (the check before the write, then the commit itself)."""
+        if self._last_tracked is not None and self._last_tracked[0] == (commit, path):
+            return self._last_tracked[1]
         # For a path that does not end with '/', ls-tree answers with that one entry or with nothing. The name it
         # prints is not compared: on macOS git stores and prints the composed spelling of a name whatever
         # spelling it was asked with.
         meta, tab, _ = self.run("ls-tree", "-z", "--full-tree", commit, "--", path).stdout.partition(b"\t")
-        if not tab:
+        found: tuple[str, str] | None = None
+        if tab:
+            fields = meta.decode("ascii", "replace").split(" ")
+            if len(fields) != 3 or fields[0] not in ("100644", "100755") or fields[1] != "blob":
+                raise GitError("the path is not a regular file in the last commit")
+            if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", fields[2]) is None:
+                raise GitError("git did not answer with an object id")
+            found = (fields[0], fields[2])
+        self._last_tracked = ((commit, path), found)
+        return found
+
+    def _tracked_mode(self, commit: str, path: str) -> str | None:
+        """The mode the repository path has in `commit` (100644 or 100755), None when the commit has no such
+        path."""
+        found = self._tracked(commit, path)
+        return None if found is None else found[0]
+
+    def blob_at(self, commit: str | None, rel: str) -> str | None:
+        """The id of the blob the note `rel` is in `commit`. None when the commit does not have it (a new note, or
+        a repository without a commit); a git that fails is raised, never answered with None."""
+        if commit is None:
             return None
-        mode = meta.split(b" ")[0].decode("ascii", "replace")
-        if mode not in ("100644", "100755"):
-            raise GitError("the path is not a regular file in the last commit")
-        return mode
+        found = self._tracked(commit, self.prefix() + rel)
+        return None if found is None else found[1]
+
+    def stored_id(self, rel: str, data: bytes) -> str:
+        """The id of the blob git would store for `data` as the note `rel`, without storing it (no -w): the clean
+        filters and line-end rules of the path apply as in commit(), so the answer is equal to blob_at() exactly
+        when committing these bytes would change nothing."""
+        return self._object_id(self.run("hash-object", f"--path={rel}", "--stdin", stdin=data))
 
     def _ignored(self, rel: str) -> bool:
         """Whether git's ignore rules match the note's path. `git check-ignore` refuses to run with literal
@@ -765,9 +844,12 @@ class Git:
             raise GitError(f"git check-ignore failed with exit code {proc.returncode}")
         return proc.returncode == 0
 
-    def commit(self, rel: str, data: bytes, message: str, parent: str | None) -> str:
+    def commit(self, rel: str, data: bytes, message: str, parent: str | None, *, branch: str,
+               still_claimed: Callable[[], bool] = lambda: True) -> str:
         """Commit `data` as the note `rel`, alone, on top of `parent` (None: the repository's first commit), and
-        return the id of the new commit. Raises GitError (or what subprocess raises) when no commit was made.
+        return the id of the new commit. `branch` is what HEAD named when `parent` was read (branch()). Raises
+        GitError (or what subprocess raises) or _Lost when no commit was made, and _CommitUnknown when git could
+        not say whether one was.
 
         The commit is built from `data` with plumbing commands, never from the work tree. `git add` followed by
         `git commit -- PATH` takes whatever the note's file holds at that instant: an editor that saved the note
@@ -787,6 +869,18 @@ class Git:
                                     moves the branch only if it is still at `parent` (or, for a first commit,
                                     only if it still does not exist). If another git command moved it since the
                                     writer read it, nothing is committed: the objects written stay unreferenced
+
+        Two questions are asked right before update-ref, after every other command of the commit has run:
+
+            which branch            update-ref compares commit ids, not names. With two branches at the same
+                                    commit, a HEAD switched from one to the other since `parent` was read would
+                                    take the commit onto a branch the checks never looked at. HEAD must still name
+                                    `branch`, or nothing is committed (GitError)
+            whose item              still_claimed(), asked here for the last time: the commands above take time,
+                                    and a claim released meanwhile makes the item someone else's to finish, or
+                                    nobody's (_Lost). This narrows the window, it does not close it: the answer
+                                    comes from a connection that commits each statement by itself, so the claim
+                                    can still be released between the answer and the update of the branch
 
         Only then is the work tree's index brought in step for this one path, so that `git status` is clean when
         the file still holds `data` and shows a later edit as what it is, a change that is not committed. A failure
@@ -817,13 +911,22 @@ class Git:
             tree = self._object_id(self.run("write-tree", env=index))
         new = self._object_id(self.run("commit-tree", tree, *(["-p", parent] if parent is not None else []),
                                        "--no-gpg-sign", "-m", message))
+        if self.branch() != branch:
+            raise GitError("HEAD names another branch than it did when the note was checked")
+        if not still_claimed():
+            raise _Lost()
         try:
             # An empty old value means "the reference must not exist": the form for a branch without a commit.
             self.run("update-ref", "-m", message, "HEAD", new, parent or "")
         except (GitError, OSError, subprocess.SubprocessError):
             # A refusal moved nothing. A git that was killed or timed out may have moved the branch first: look,
-            # because a commit that exists must not be answered by putting the old text back.
-            if self.parent() != new:
+            # because a commit that exists must not be answered by putting the old text back. And when the look
+            # itself fails, nothing is known: that is an outcome of its own, not "no commit was made".
+            try:
+                moved = self.parent() == new
+            except (GitError, OSError, subprocess.SubprocessError):
+                raise _CommitUnknown() from None
+            if not moved:
                 raise
         self._index_in_step(mode, blob, path)
         return new
@@ -852,21 +955,58 @@ class Git:
                   "running in the vault?): `git status` shows the note as changed, and the next writer run "
                   "refuses to start, until `git reset -q -- <the note>` is run in the vault")
 
+    def _index_entry(self, rel: str) -> tuple[str, str] | None:
+        """(mode, blob id) the work tree's index holds for the note, None when it has no entry for it. An entry
+        that is in the middle of a merge is not one entry: raised."""
+        out = self.run("ls-files", "-s", "-z", "--", rel).stdout
+        # Asked about `a.md`, ls-files also lists what the index holds below a folder of that name: only the
+        # entry of the path itself counts (compared composed: on macOS git prints the composed spelling).
+        wanted = unicodedata.normalize("NFC", rel)
+        entries = [meta.decode("ascii", "replace").split(" ")
+                   for meta, tab, name in (e.partition(b"\t") for e in out.split(b"\0") if e)
+                   if tab and unicodedata.normalize("NFC", name.decode("utf-8", "surrogateescape")) == wanted]
+        if not entries:
+            return None
+        if len(entries) != 1 or len(entries[0]) != 3 or entries[0][2] != "0":
+            raise GitError("the index holds more than one entry for the note")
+        return entries[0][0], entries[0][1]
+
+    def index_left_behind(self, rel: str, commit: str) -> bool:
+        """Whether the work tree's index holds for the note exactly what the commit before `commit` holds for it
+        (no entry counts, for a note that `commit` created): the state a writer leaves when it stops between
+        moving the branch to `commit` and bringing the index in step.
+
+        This is how the writer's own unfinished step is told from a change a person staged for the same note:
+        both show as a staged difference from HEAD, and only the first may be overwritten without asking."""
+        proc = self.run("rev-parse", "--verify", "-q", f"{commit}^1^{{commit}}", check=False)
+        if proc.returncode not in (0, 1):  # 1: `commit` is the repository's first one, with nothing before it
+            raise GitError(f"git rev-parse failed with exit code {proc.returncode}")
+        before = self._tracked(self._object_id(proc), self.prefix() + rel) if proc.returncode == 0 else None
+        return self._index_entry(rel) == before
+
+    def repair_index(self, rel: str, commit: str) -> None:
+        """The work tree's index entry of the note made equal to what `commit` holds for it: the last step of
+        commit(), done later for a commit that was made without it. A failure is logged, not raised, as there."""
+        found = self._tracked(commit, self.prefix() + rel)
+        if found is not None:
+            self._index_in_step(found[0], found[1], self.prefix() + rel)
+
     def last_commit_of(self, rel: str) -> str | None:
-        out = self.run("log", "-1", "--format=%H", "--", rel, check=False).stdout.decode().strip()
+        """The newest commit that changed the note, None when no commit did. A git that fails is raised."""
+        out = self.run("log", "-1", "--format=%H", "--", rel).stdout.decode("ascii", "replace").strip()
         return out or None
 
     def committed_bytes(self, commit: str | None, rel: str) -> bytes | None:
-        """The note as `commit` has it, or None when it is not in it (a new note, or a repository without one)."""
-        if commit is None:
-            return None
-        proc = self.run("show", f"{commit}:./{rel}", check=False)
-        return proc.stdout if proc.returncode == 0 else None
+        """The note as `commit` has it, or None when it is not in it (a new note, or a repository without one).
+        None means exactly that: a git that fails is raised, because the caller takes None for "nothing was
+        committed here before" and would compare the note with an empty text."""
+        blob = self.blob_at(commit, rel)
+        return None if blob is None else self.run("cat-file", "blob", blob).stdout
 
     def commit_that_added(self, rel: str, text: str) -> str | None:
         """The newest commit that changed how often `text` occurs in the note: for a block's opening marker, the
-        commit that wrote the block."""
-        out = self.run("log", "-1", "--format=%H", f"-S{text}", "--", rel, check=False).stdout.decode().strip()
+        commit that wrote the block. None when no commit did; a git that fails is raised."""
+        out = self.run("log", "-1", "--format=%H", f"-S{text}", "--", rel).stdout.decode("ascii", "replace").strip()
         return out or None
 
 
@@ -939,14 +1079,28 @@ class Vault:
             raise Refused("block_altered")
         return found is True
 
-    def _uncommitted(self, loc: Location) -> bool:
+    def _uncommitted(self, loc: Location, data: bytes | None, parent: str | None) -> bool:
         """With git: the target differs from the last commit in any way. A note that is in the commit and not in
         the folder (deleted, or its folder moved away) differs too: written as a new note it would be committed
         as "every line deleted, the block added". So does a note, or a folder on the way to it, that git has
         under another letter case than the folder (renamed outside git on a file system that folds case): its
         block would be committed as a second path next to the old one. A path that is in neither, under any
-        spelling, is a new note, and not a difference."""
-        return self.git is not None and self.git.dirty(loc.rel)
+        spelling, is a new note, and not a difference.
+
+        `git status` is asked first, and it is not believed alone. It says nothing about a path flagged
+        skip-worktree or assume-unchanged, nor about one left out of a sparse checkout: a person's edit of such a
+        note was committed under the proposal's name, and a tracked note that was not in the folder was replaced
+        by the block alone. So for a path that `parent` (the commit the new one is built on) holds, the bytes
+        that were read (`data`, None when the note is not there) are compared with it here: they must be what
+        git would store for them, to the last byte."""
+        if self.git is None:
+            return False
+        if self.git.dirty(loc.rel):
+            return True
+        tracked = self.git.blob_at(parent, loc.rel)
+        if tracked is None:
+            return False
+        return data is None or self.git.stored_id(loc.rel, data) != tracked
 
     def plan(self, item: Item) -> Plan:
         """Dry run: what apply() would do, without creating, writing or committing anything."""
@@ -955,11 +1109,12 @@ class Vault:
                 raise Refused("body_contains_marker")
             loc = locate(self.root_fd, item.target_path)
             try:
+                parent = self.git.parent() if self.git is not None else None
                 data = read_note(loc)
                 if self._already(item, data):
                     return Plan("already_present")
                 self._check(item, loc, data)
-                if self._uncommitted(loc):
+                if self._uncommitted(loc, data, parent):
                     raise Refused("target_uncommitted")
             finally:
                 loc.close()
@@ -985,6 +1140,8 @@ class Vault:
                 log.debug("proposal %d: target %s", item.proposal_id, _shown(loc.rel))
                 # Read before the note and before every check: the commit is built on this one, and is not made
                 # if the branch has moved by then, so it lands on the state the checks below saw or not at all.
+                # The name of the branch is read with it: two branches can be at one commit (Git.commit).
+                branch = self.git.branch() if self.git is not None else ""
                 parent = self.git.parent() if self.git is not None else None
                 try:
                     data = read_note(loc)
@@ -997,9 +1154,10 @@ class Vault:
                               item.proposal_id)
                     continue
                 if self._already(item, data):
-                    return Applied(ref=self._ref_for_existing(item, loc, data, parent, still_claimed), already=True)
+                    return Applied(ref=self._ref_for_existing(item, loc, data, parent, branch, still_claimed),
+                                   already=True)
                 text = self._check(item, loc, data)
-                if self._uncommitted(loc):
+                if self._uncommitted(loc, data, parent):
                     raise Refused("target_uncommitted")
                 new = append_block(text, render_block(item.proposal_id, item.body, item.consumer, now))
                 if not still_claimed():
@@ -1016,9 +1174,19 @@ class Vault:
                     if self.git is None:
                         return Applied(ref=f"sha256:{sha256_hex(new_bytes)}")
                     try:
-                        return Applied(ref=self.git.commit(loc.rel, new_bytes, commit_message(item), parent))
+                        return Applied(ref=self.git.commit(loc.rel, new_bytes, commit_message(item), parent,
+                                                           branch=branch, still_claimed=still_claimed))
+                    except (_Lost, psycopg2.Error):
+                        # The claim was gone when Git.commit asked for the last time, or the question itself
+                        # failed. It is asked before the branch is moved, so no commit was made: the note goes
+                        # back to what it was, and the item is not this run's to mark (_Lost: the vault is as
+                        # it was before; a database error ends the run).
+                        self._restore(loc, data, new_bytes, created)
+                        raise
                     except (GitError, OSError, subprocess.SubprocessError):
-                        # No commit was made (Git.commit raises only then): the note goes back to what it was.
+                        # No commit was made (Git.commit raises these only then): the note goes back to what it
+                        # was. _CommitUnknown is none of them and passes through: nothing is put back when a
+                        # commit may exist.
                         self._restore(loc, data, new_bytes, created)
                         raise Refused("git_failed") from None
                 finally:
@@ -1027,38 +1195,76 @@ class Vault:
                 loc.close()
         raise Refused("stale_base")  # not reached
 
-    def _ref_for_existing(self, item: Item, loc: Location, data: bytes, parent: str | None,
+    def _ref_for_existing(self, item: Item, loc: Location, data: bytes, parent: str | None, branch: str,
                           still_claimed: Callable[[], bool]) -> str:
-        """written_ref for a block that is already in the note (crash recovery)."""
+        """written_ref for a block that is already in the note (crash recovery).
+
+        With git the answer is always a commit that holds the block, never a hash of the file: an item recorded
+        as written with a reference that is no commit would say that git has what it does not have. Three states
+        of the note are told apart, by comparing the bytes that were read with the commit HEAD is at (`parent`),
+        not by what `git status` reports (see _uncommitted for what it leaves out):
+
+            committed       the commit holds, for this path, exactly what git would store for these bytes. The
+                            block was committed by an earlier run, and the reference is the commit that brought
+                            its marker in. If the work tree's index still holds the note as it was before that
+                            commit, the run stopped between moving the branch and bringing the index in step (or
+                            that step gave up and the outcome could not be recorded): the entry is put right
+                            here. Left alone it reads as a staged change that takes the block out again, and this
+                            item was recorded as failed (target_uncommitted) although it was written and
+                            committed. Any other staged difference for the note is a person's: not touched,
+                            target_uncommitted
+            ignored         git does not have the path and its ignore rules match it: git_failed, as for a new
+                            note written there (Git.commit). The owner keeps that path out of the history
+            not committed   the write happened and its commit did not. Committed here only when the block is all
+                            that separates the note from the commit: anything else in the difference is
+                            someone's uncommitted edit, which is not this proposal's to commit under its name
+
+        A git command that fails on the way is git_failed: nothing here answers a failure with "not there"."""
         if self.git is None:
             return f"sha256:{sha256_hex(data)}"
-        if self.git.dirty(loc.rel):
-            # The write happened and its commit did not. Committed here only when the block is all that separates
-            # the note from its last commit: anything else in the difference is someone's uncommitted edit, which
-            # is not this proposal's to commit under its name.
-            committed = self.git.committed_bytes(parent, loc.rel)
-            try:
-                text = data.decode("utf-8")
-                before = "" if committed is None else committed.decode("utf-8")
-            except UnicodeDecodeError:
-                raise Refused("target_uncommitted") from None
-            added = text[len(before):].lstrip("\n") if text.startswith(before) else ""
-            if not is_block(added, item.proposal_id, item.body, item.consumer):
-                raise Refused("target_uncommitted")
-            # A commit is a change made under the item's name, like a write: not without the claim. An item whose
-            # claim was released while this writer was away is someone else's to finish, or nobody's.
-            if not still_claimed():
-                raise _Lost()
-            try:
-                # The bytes that were just compared, not the file: what it holds a moment later was not.
-                return self.git.commit(loc.rel, data, commit_message(item), parent)
-            except (GitError, OSError, subprocess.SubprocessError):
-                raise Refused("git_failed") from None
-        # The block may sit in the middle of the note by now, under later commits: its own commit is the one that
-        # brought its marker in, not the note's latest.
         marker = f"<!-- {MARKER}{item.proposal_id} -->"
-        return (self.git.commit_that_added(loc.rel, marker) or self.git.last_commit_of(loc.rel)
-                or f"sha256:{sha256_hex(data)}")
+        try:
+            tracked = self.git.blob_at(parent, loc.rel)
+            if tracked is not None and tracked == self.git.stored_id(loc.rel, data):
+                # The block may sit in the middle of the note by now, under later commits: its own commit is the
+                # one that brought its marker in, not the note's latest.
+                added_by = self.git.commit_that_added(loc.rel, marker) or self.git.last_commit_of(loc.rel)
+                if added_by is None:
+                    raise GitError("no commit of the note was found")
+                if self.git.dirty(loc.rel):
+                    if not self.git.index_left_behind(loc.rel, added_by):
+                        raise Refused("target_uncommitted")
+                    self.git.repair_index(loc.rel, parent)
+                return added_by
+            if tracked is None and self.git._ignored(loc.rel):
+                raise GitError("the note's path is ignored by git")
+            committed = self.git.committed_bytes(parent, loc.rel)
+        except (GitError, OSError, subprocess.SubprocessError):
+            raise Refused("git_failed") from None
+        try:
+            text = data.decode("utf-8")
+            before = "" if committed is None else committed.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Refused("target_uncommitted") from None
+        # Exactly what a write appends to the committed text: the separator append_block() puts there, then the
+        # block. Any other number of newlines in between was typed by someone, and is a difference of its own.
+        start = before + separator(before)
+        added = text[len(start):] if text.startswith(start) else ""
+        if not is_block(added, item.proposal_id, item.body, item.consumer):
+            raise Refused("target_uncommitted")
+        # A commit is a change made under the item's name, like a write. An item whose claim was released while
+        # this writer was away is someone else's to finish, or nobody's. Asked here before any object is made, and
+        # by Git.commit once more right before the branch is moved. That narrows the window in which a released
+        # claim still gets its commit; it does not close it: the connection commits each statement by itself, so
+        # no answer about the claim holds until the branch has moved.
+        if not still_claimed():
+            raise _Lost()
+        try:
+            # The bytes that were just compared, not the file: what it holds a moment later was not.
+            return self.git.commit(loc.rel, data, commit_message(item), parent, branch=branch,
+                                   still_claimed=still_claimed)
+        except (GitError, OSError, subprocess.SubprocessError):
+            raise Refused("git_failed") from None
 
     def _make_folders(self, loc: Location) -> list[tuple[int, str]]:
         """Create the missing folders; loc.dir_fd becomes the note's folder. Returns (parent fd, name) pairs of
@@ -1166,22 +1372,23 @@ class Vault:
             os.rename(tmp, loc.name, src_dir_fd=loc.dir_fd, dst_dir_fd=loc.dir_fd)
 
     def _restore(self, loc: Location, old: bytes | None, new: bytes, created: list[tuple[int, str]]) -> None:
-        """Undo a write whose commit was not made, but only if the note is still the file we wrote, holding what
-        we wrote. Nothing was staged for the commit (see Git.commit), so there is nothing to unstage."""
+        """Undo a write whose commit was not made (git failed, or the claim was gone when the commit was about to
+        be made), but only if the note is still the file we wrote, holding what we wrote. Nothing was staged for
+        the commit (see Git.commit), so there is nothing to unstage."""
         try:
             try:
                 ours = read_note(loc) == new
             except _Changed:  # another file under the note's name by now
                 ours = False
             if not ours:
-                log.warning("the note changed after a failed commit: left as it is")
+                log.warning("the note changed after a commit that was not made: left as it is")
             elif old is None:
                 os.unlink(loc.name, dir_fd=loc.dir_fd)
                 _remove_folders(created)
             else:
                 _close_folders(self._write(loc, new, old))
         except (OSError, Refused, _Changed) as exc:
-            log.error("could not restore a note after a failed commit (%s)", type(exc).__name__)
+            log.error("could not restore a note after a commit that was not made (%s)", type(exc).__name__)
 
 
 def _chmod_folder(fd: int, mode: int, special: int) -> None:
@@ -1212,11 +1419,6 @@ def _close_folders(created: list[tuple[int, str]]) -> None:
         except OSError:
             pass
     created.clear()
-
-
-class _Lost(Exception):
-    """The claim is no longer ours (released as stale or taken over): asked right before the write, and before a
-    commit made for a block found in place. This run did not touch the vault."""
 
 
 # ------------------------------------------------------------------------------------------------- the run
@@ -1281,11 +1483,23 @@ def _pgcode(exc: psycopg2.Error) -> str:
 
 
 def _check_staged(git: Git, own_targets: list[str], vault: Vault) -> None:
-    """Refuse to run when the work tree has staged changes, except notes of this writer's unfinished claims."""
-    staged = git.staged()
+    """Refuse to run when the work tree has staged changes, except notes of this writer's unfinished claims.
+
+    A staged change is not always a person's. A writer run that stopped between its commit and the update of the
+    index (or whose update gave up, see Git._index_in_step) leaves the index holding the note as it was before:
+    git shows that as a staged change that takes the block out again. "Commit them" is then the wrong advice, a
+    commit of it would revert an approved block, so the refusal says how to look and what puts it right. For a
+    claim that is still open the next run repairs the entry by itself (_ref_for_existing); this refusal is what is
+    left for an item whose outcome was recorded, or whose claim was released, with the index still behind."""
+    try:
+        staged = git.staged()
+        prefix = git.prefix() if staged else ""
+    except (GitError, OSError, subprocess.SubprocessError):
+        # Outside any handler this was a traceback. The command name and exit code only, as everywhere.
+        raise WriterConfigError("git could not list the staged changes of the vault work tree (can this user read "
+                                "the repository, and is another git command stuck in it?)") from None
     if not staged:
         return
-    prefix = git.prefix()
     allowed: set[str] = set()
     for target in own_targets:
         try:
@@ -1296,9 +1510,42 @@ def _check_staged(git: Git, own_targets: list[str], vault: Vault) -> None:
         loc.close()
     if set(staged) - allowed:
         raise WriterConfigError(
-            f"the vault work tree has {len(set(staged) - allowed)} staged change(s): commit or unstage them first "
-            "(the writer commits one note at a time and must not include anything else)"
+            f"the vault work tree has {len(set(staged) - allowed)} staged change(s): the writer commits one note "
+            "at a time and does not start while anything else is staged. Look at them with `git diff --cached` "
+            "before doing anything. After a writer run that was interrupted, a staged change can be the writer's "
+            "own index entry, left behind for a note whose block is already committed: it shows the block as "
+            "removed, committing it would take an approved block out of the note, and `git reset -q -- <path>` "
+            "puts it right. Changes you staged yourself: commit or unstage them"
         )
+
+
+def _git_entry_above(vault_dir: Path) -> bool:
+    """Whether the vault folder, or a folder above it, has an entry named `.git` (a folder, or the file a linked
+    work tree or a submodule has): the sign of a repository that needs no git to be read."""
+    here = Path(os.path.realpath(vault_dir))
+    return any(os.path.lexists(folder / ".git") for folder in (here, *here.parents))
+
+
+def _use_git(vault_dir: Path, git: bool | None, executable: str = "git") -> bool:
+    """Whether this run commits its writes. `git` is the option: True (--git), False (--no-git), None (neither).
+
+    With neither option git is used when it says that the vault is inside a work tree. When it does not say so,
+    the reason matters. No repository there: the run writes without commits, as it always did. But "git is not
+    installed", "git failed", "git timed out" and "git refuses a work tree owned by someone else" gave the same
+    answer, and a vault under git was then written without a single commit and without a word. So a `.git` entry
+    in the vault folder or above it, with a git that does not confirm the work tree, refuses the run: the
+    operator repairs git, or says with --no-git that no commits are wanted."""
+    if git is False:
+        return False
+    detected = Git.detect(vault_dir, executable)
+    if git and not detected:
+        raise WriterConfigError("--git was given but MG_VAULT_DIR is not inside a git work tree (or git is missing)")
+    if not detected and _git_entry_above(vault_dir):
+        raise WriterConfigError(
+            "MG_VAULT_DIR or a folder above it has a .git entry, but git did not confirm that the vault is inside "
+            "a work tree (git is not installed, it failed or timed out, or it refuses a repository owned by "
+            "another user): repair git and pass --git, or pass --no-git to write without commits")
+    return detected
 
 
 def run_writer(
@@ -1315,10 +1562,7 @@ def run_writer(
     """One writer run. Raises WriterConfigError when the run is refused before anything is claimed."""
     if not vault_dir.is_dir():
         raise WriterConfigError("MG_VAULT_DIR is not a readable folder")
-    detected = Git.detect(vault_dir, git_executable) if git is not False else False
-    use_git = detected if git is None else git
-    if use_git and not detected:
-        raise WriterConfigError("--git was given but MG_VAULT_DIR is not inside a git work tree (or git is missing)")
+    use_git = _use_git(vault_dir, git, git_executable)
     try:
         conn = connect(dsn, "MG_WRITER_DSN", "memory-gate-writer")
     except RoleRefused as exc:
@@ -1398,11 +1642,40 @@ def _process(cur: Any, vault: Vault, item: Item, result: Result, now: Callable[[
         cur.execute("SELECT 1 FROM mg.my_claims WHERE proposal_id = %s AND revision = %s", (pid, revision))
         return cur.fetchone() is not None
 
+    # mg.claim answered without an error. That alone is not taken for "the item is this writer's": the function
+    # belongs to the database, and a version of it that answers an item it has just set aside (failed, by a
+    # check of its own) with a revision must not get that item checked, found in place or
+    # marked by this run. So the claim is looked up before the vault is: an item that is not among this role's
+    # claims at the revision the function gave is skipped like a claim lost to another writer. An answer with
+    # nothing is the database saying that it set the item aside: counted as failed, below.
+    if not item.resumed and revision is None:
+        # The one case in which mg.claim answers with nothing: the policy approved the item by itself, and its
+        # folder now holds a note the database keeps in a reserved scope. The database recorded it failed
+        # (policy_recheck); nothing else tells anyone, so it is counted and logged above INFO.
+        result.failed["policy_recheck"] += 1
+        result.failed_ids.append(pid)
+        log.warning("proposal %d: set aside by the database at claim (policy_recheck): its folder now holds a "
+                    "reserved note; a person decides whether to requeue it", pid)
+        return
+    if not item.resumed and not still_claimed():
+        result.skipped += 1
+        log.info("proposal %d: not among this writer's claims after mg.claim, skipped", pid)
+        return
+
     try:
         applied = vault.apply(item, now(), still_claimed)
     except _Lost:
         result.skipped += 1
-        log.warning("proposal %d: the claim was released before the write; vault not touched", pid)
+        log.warning("proposal %d: the claim was released before the write was finished; nothing was committed "
+                    "and a note already written was put back", pid)
+        return
+    except _CommitUnknown:
+        # Neither written nor failed: marking it failed would call a write that may be committed a failure, and
+        # putting the note back would leave it behind its own commit. The claim stays open, and the next run
+        # (which resumes it) finds the block in place, committed or not, and finishes the item.
+        result.errors += 1
+        log.error("proposal %d: git failed while moving the branch and could not say whether the commit was made; "
+                  "the note is left as written and the claim open, the next run finishes the item", pid)
         return
     except Refused as exc:
         _finish(cur, pid, revision, result, failed=exc)

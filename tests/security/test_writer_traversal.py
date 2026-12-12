@@ -24,6 +24,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from memory_gate import writer
+from memory_gate.validation import BIDI_CONTROLS, ProposalRejected, check_proposal, check_target_path
 from memory_gate.writer import Item, Refused, Vault
 
 WHEN = datetime(2026, 3, 9, tzinfo=UTC)
@@ -183,6 +184,35 @@ def test_trap_targets_never_leave_the_vault(traps, name, target):
 )
 def test_trap_targets_fail_with_the_documented_reason(traps, target, code):
     assert traps.check(target) == ("failed", code)
+
+
+@pytest.mark.parametrize("target", hostile.values(hostile.BIDI_MD_PATHS), ids=hostile.ids(hostile.BIDI_MD_PATHS))
+def test_a_note_path_with_a_bidi_control_is_refused_when_filed_and_when_written(traps, target):
+    """A path that ends in .md and reads in another order than it is stored. The writer always refused it
+    (bad_path); the server took the proposal all the same, and a person approved what could never be written.
+    Both sides refuse it now. (The fixture that was meant to show this did not end in .md, so `not a Markdown
+    note` answered for it on both sides and the rule itself was never reached.)"""
+    assert target.lower().endswith(".md") and not any(seg.startswith(".") for seg in target.split("/"))
+    with pytest.raises(ProposalRejected, match="bidirectional control"):  # the server: rejected:validation
+        check_proposal(BODY, target)
+    check_target_path(target)  # the shape alone, which the table enforces and the sync reads by, still passes
+    assert traps.check(target) == ("failed", "bad_path")
+
+
+def test_the_bidi_fixtures_cover_every_control_of_the_rule():
+    assert len(hostile.BIDI_MD_PATHS) >= 4
+    assert set(hostile.BIDI_CONTROLS) == set(BIDI_CONTROLS) == set(writer._BIDI)
+    for ch in hostile.BIDI_CONTROLS:  # each one alone, in the name and in a folder
+        for target in (f"Projects/pl{ch}an.md", f"Pro{ch}jects/plan.md"):
+            with pytest.raises(ProposalRejected, match="bidirectional control"):
+                check_proposal(BODY, target)
+            with pytest.raises(Refused) as info:
+                writer.split_target(target)
+            assert info.value.code == "bad_path", f"U+{ord(ch):04X}"
+    # Not refused, by either side: zero-width and tag characters (shown as escapes by the review tool).
+    for name in ("zero_width_name", "tag_name"):
+        target = dict(hostile.PATHS)[name]
+        assert check_proposal(BODY, target).target_path == target and writer.split_target(target)
 
 
 SEGMENTS = st.one_of(

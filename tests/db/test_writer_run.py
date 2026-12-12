@@ -409,6 +409,107 @@ def test_a_locked_index_leaves_the_commit_made_and_the_item_written(db, repo, mo
     assert write(db, repo, git=True).written_ids == [second]
 
 
+class Killed(BaseException):
+    """Stands for a writer process that dies: nothing in the writer catches it."""
+
+
+@needs_git
+def test_a_run_killed_after_its_commit_and_before_the_index_ends_written_on_the_next_run(db, repo, monkeypatch):
+    """The process dies between `update-ref` and the update of the index. The claim stays open, the branch holds
+    the block, the index holds the note as it was. The next run resumes the claim, finds the block committed, puts
+    the index right and records the commit: before, it recorded this written proposal as failed
+    (target_uncommitted), and only a `git reset` by hand let anything else be written."""
+    pid = propose(db)
+    approve(db, pid)
+    real = writer.Git._index_in_step
+    died = []
+
+    def die_once(self, mode, blob, path):
+        if not died:
+            died.append(1)
+            raise Killed()
+        return real(self, mode, blob, path)
+
+    monkeypatch.setattr(writer.Git, "_index_in_step", die_once)
+    with pytest.raises(Killed):
+        write(db, repo, git=True)
+    head = git(repo, "rev-parse", "HEAD").strip()
+    assert died and outcome(db, pid)[1] == "writing"
+    assert git(repo, "status", "--porcelain") == "MM Projects/plan.md\n"
+    assert git(repo, "log", "-1", "--format=%s").strip() == f"memory-gate: proposal {pid} from {db.role('proposer')}"
+
+    second = propose(db, body="A second line.")
+    approve(db, second)
+    result = write(db, repo, git=True)  # no `git reset` in between
+    assert (result.resumed, result.written, result.already_present, result.errors) == (1, 2, 1, 0)
+    assert not result.failed and result.written_ids == [pid, second]
+    assert outcome(db, pid)[1:] == ("written", head, None)
+    assert git(repo, "status", "--porcelain") == ""
+    assert git(repo, "rev-list", "--count", "HEAD").strip() == "3"  # initial, the first block, the second block
+    text = (repo / "Projects/plan.md").read_text(encoding="utf-8")
+    assert text.count(f"<!-- memory-gate:proposal={pid} -->") == 1 and git(repo, "show", "HEAD:Projects/plan.md") == text
+
+
+@needs_git
+def test_a_git_that_cannot_say_whether_the_commit_was_made_leaves_the_claim_open(db, repo, monkeypatch, caplog):
+    """`update-ref` times out after moving the branch, and the look at the branch fails too. The item is neither
+    written nor failed: the run ends with exit code 1, and the next one records the commit that was made."""
+    pid = propose(db)
+    approve(db, pid)
+    real_run = writer.Git.run
+    state = {"moved": False, "look_failed": False}
+
+    def run(self, *args, **kwargs):
+        if args[0] == "update-ref" and not state["moved"]:
+            state["moved"] = True
+            real_run(self, *args, **kwargs)
+            raise subprocess.TimeoutExpired("git update-ref", 120)
+        if args[0] == "rev-parse" and state["moved"] and not state["look_failed"]:
+            state["look_failed"] = True
+            raise subprocess.TimeoutExpired("git rev-parse", 120)
+        return real_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(writer.Git, "run", run)
+    with caplog.at_level(logging.ERROR, logger="memory_gate.writer"):
+        result = write(db, repo, git=True)
+    monkeypatch.undo()
+    assert state == {"moved": True, "look_failed": True}
+    assert (result.written, result.errors, result.exit_code) == (0, 1, 1) and not result.failed
+    assert outcome(db, pid)[1] == "writing"  # not marked failed: the commit may exist (here it does)
+    assert "could not say whether the commit was made" in caplog.text and "plan.md" not in caplog.text
+    head = git(repo, "rev-parse", "HEAD").strip()
+    again = write(db, repo, git=True)
+    assert (again.resumed, again.written, again.already_present, again.exit_code) == (1, 1, 1, 0)
+    assert outcome(db, pid)[1:3] == ("written", head) and git(repo, "status", "--porcelain") == ""
+
+
+@needs_git
+def test_a_claim_released_while_the_commit_is_built_leaves_no_commit_and_no_block(db, repo, monkeypatch):
+    """The approver releases the claim after the note was written and before the branch moves. The writer asks
+    once more right before `update-ref`: nothing is committed, the note is taken back, the item is skipped."""
+    pid = propose(db)
+    approve(db, pid)
+    db.run("admin", "UPDATE mg.settings SET value = '0' WHERE key = 'claim_timeout_minutes'")
+    real_run = writer.Git.run
+    released = []
+
+    def run(self, *args, **kwargs):
+        done = real_run(self, *args, **kwargs)
+        if args[0] == "commit-tree" and not released:  # every command of the commit but the last has run
+            rev = db.one("approver", "SELECT revision FROM mg.approved_unwritten WHERE proposal_id = %s", (pid,))
+            released.append(db.one("approver", "SELECT mg.release_stale(%s, %s)", (pid, rev)))
+        return done
+
+    monkeypatch.setattr(writer.Git, "run", run)
+    head = git(repo, "rev-parse", "HEAD")
+    result = write(db, repo, git=True)
+    monkeypatch.undo()
+    assert released and (result.skipped, result.written, result.errors, result.exit_code) == (1, 0, 0, 0)
+    assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain") == ""
+    assert (repo / "Projects/plan.md").read_text(encoding="utf-8") == "# Plan\n\nWater daily.\n"
+    assert outcome(db, pid)[1:] == ("failed", None, "stale claim")
+
+
 @needs_git
 def test_a_block_found_in_place_is_not_committed_once_the_claim_was_released(db, repo, monkeypatch):
     """The writer died between the write and the commit, and the approver released its claim. A run that had
@@ -444,10 +545,30 @@ def test_staged_changes_refuse_the_run(db, repo):
     git(repo, "add", "Projects/plan.md")
     pid = propose(db, target="Ideas/x.md")
     approve(db, pid)
-    with pytest.raises(WriterConfigError, match="staged change"):
+    with pytest.raises(WriterConfigError, match="staged change") as info:
         write(db, repo, git=True)
+    # What to do is said for both causes: a person's staged change, and the index entry an interrupted run leaves.
+    assert "git diff --cached" in str(info.value) and "git reset -q -- <path>" in str(info.value)
     assert outcome(db, pid)[1] == "queued"
     assert writer.main([], {"MG_WRITER_DSN": db.dsn("writer"), "MG_VAULT_DIR": str(repo)}) == 2
+
+
+@needs_git
+def test_a_git_that_fails_at_the_start_of_a_run_is_a_refused_configuration_not_a_traceback(db, repo, monkeypatch):
+    pid = propose(db)
+    approve(db, pid)
+    real_run = writer.Git.run
+
+    def run(self, *args, **kwargs):
+        if args[0] == "diff":
+            raise writer.GitError("git diff failed with exit code 128")
+        return real_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(writer.Git, "run", run)
+    with pytest.raises(WriterConfigError, match="could not list the staged changes"):
+        write(db, repo, git=True)
+    assert writer.main(["--git"], {"MG_WRITER_DSN": db.dsn("writer"), "MG_VAULT_DIR": str(repo)}) == 2
+    assert outcome(db, pid)[1] == "queued"
 
 
 @needs_git

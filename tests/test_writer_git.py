@@ -77,17 +77,64 @@ def test_new_note_in_a_new_folder_is_committed(repo):
     assert git(repo, "show", "--name-only", "--format=", "HEAD").split() == ["Ideas/new.md"]
 
 
-def test_hooks_are_not_run(repo):
-    marker = repo.parent / "hook-ran"
-    hook = repo / ".git/hooks/pre-commit"
-    hook.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n", encoding="utf-8")
-    hook.chmod(0o755)
+# The hooks git can run for the commands of one writer commit. A `pre-commit` hook proves nothing here: it belongs
+# to `git commit`, and `commit-tree` never runs it. These two belong to the plumbing itself: `reference-transaction`
+# runs when `update-ref` moves the branch, `post-index-change` when `read-tree` or `update-index` writes an index.
+PLUMBING_HOOKS = ["reference-transaction", "post-index-change"]
+
+
+def install_hooks(repo: Path) -> dict[str, Path]:
+    """Each hook leaves a file behind when it runs, and fails: a hook that ran is seen, and felt."""
+    ran = {}
+    for name in PLUMBING_HOOKS:
+        ran[name] = repo.parent / f"hook-ran-{name}"
+        hook = repo / ".git/hooks" / name
+        hook.write_text(f"#!/bin/sh\ntouch '{ran[name]}'\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+    return ran
+
+
+def test_hooks_are_not_run(repo, monkeypatch):
+    ran = install_hooks(repo)
+    seen = []
+    real = subprocess.run
+
+    def record(cmd, *args, **kwargs):
+        seen.append(list(cmd))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(writer.subprocess, "run", record)
     v = Vault(repo, git=Git(repo))
     try:
-        v.apply(item(), WHEN)
+        applied = v.apply(item(), WHEN)
+        v.apply(item(target="Ideas/new.md", pid=4), WHEN)
     finally:
         v.close()
-    assert not marker.exists()
+    monkeypatch.undo()
+    # Looked at before this test runs a git command of its own: `git status` writes the index, and its hook runs.
+    assert not any(marker.exists() for marker in ran.values()), [n for n, m in ran.items() if m.exists()]
+    for name in PLUMBING_HOOKS:
+        (repo / ".git/hooks" / name).unlink()
+    assert applied.ref == git(repo, "rev-parse", "HEAD~1").strip() and git(repo, "status", "--porcelain") == ""
+    # Why they did not run: every command line of the writer points git at a hooks folder that holds none.
+    calls = [cmd for cmd in seen if cmd and cmd[0] == "git"]
+    assert {"update-ref", "update-index", "read-tree", "commit-tree"} <= {word for cmd in calls for word in cmd}
+    for cmd in calls:
+        settings = [cmd[i + 1] for i, word in enumerate(cmd[:-1]) if word == "-c"]
+        assert "core.hooksPath=/dev/null" in settings, cmd[:12]
+
+
+def test_the_hooks_of_that_test_do_run_for_the_same_commands_without_the_writers_setting(repo):
+    """What makes the test above mean something: the same two commands, run by hand, do start these hooks. Where
+    this version of git does not know one of them, the test above proved nothing about it, and this one says so."""
+    ran = install_hooks(repo)
+    head = git(repo, "rev-parse", "HEAD").strip()
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/heads/probe", head], capture_output=True, check=False)
+    subprocess.run(["git", "-C", str(repo), "update-index", "--refresh"], capture_output=True, check=False)
+    subprocess.run(["git", "-C", str(repo), "read-tree", head], capture_output=True, check=False)
+    missing = [name for name, marker in ran.items() if not marker.exists()]
+    if missing:
+        pytest.skip(f"this version of git did not run {', '.join(missing)}: nothing to compare with")
 
 
 def test_consumer_is_neutralised_in_the_commit_message(repo):
@@ -122,7 +169,9 @@ def test_git_failure_restores_the_note_and_stages_nothing(repo, monkeypatch, sta
     real_run = Git.run
 
     def failing(self, *args, **kwargs):
-        if args[0] == stage:
+        # hash-object is also what compares the note with the last commit before anything is written (without
+        # -w, see the tests of skip-worktree below): here it is the one of the commit that fails, which stores.
+        if args[0] == stage and (stage != "hash-object" or "-w" in args):
             raise GitError(f"git {stage} failed with exit code 128")
         return real_run(self, *args, **kwargs)
 
@@ -707,9 +756,11 @@ def test_the_commit_itself_refuses_a_path_git_holds_under_another_spelling(foldi
     head, status = git(folding, "rev-parse", "HEAD"), git(folding, "status", "--porcelain")
     g = Git(folding)
     with pytest.raises(GitError):
-        g.commit(f"Projects/{name}", b"# Plan\n\nblock\n", "memory-gate: proposal 3 from alice", head.strip())
+        g.commit(f"Projects/{name}", b"# Plan\n\nblock\n", "memory-gate: proposal 3 from alice", head.strip(),
+                 branch=g.branch())
     with pytest.raises(GitError):
-        g.commit(f"projects/{name.lower()}", b"# Plan\n\nblock\n", "memory-gate: proposal 3 from alice", head.strip())
+        g.commit(f"projects/{name.lower()}", b"# Plan\n\nblock\n", "memory-gate: proposal 3 from alice", head.strip(),
+                 branch=g.branch())
     assert git(folding, "rev-parse", "HEAD") == head and git(folding, "status", "--porcelain") == status
     assert tree(folding) == ["Projects/other.md", "Projects/plan.md"]
 
@@ -787,3 +838,579 @@ def test_one_file_under_two_spellings_is_found_even_when_git_was_told_that_case_
     rename(repo / "Projects/plan.md", repo / "Projects/Plan.md")
     assert Git(repo).spelled_otherwise("Projects/Plan.md") and not Git(repo).spelled_otherwise("Projects/other.md")
     refused_and_untouched(repo, ["Projects/Plan.md"])
+
+
+# ------------------------------------------------------- the claim is asked once more right before the branch moves
+
+
+def answers(*given: bool):
+    """A claim that answers the writer's questions in this order, and says how often it was asked."""
+    left, asked = list(given), []
+
+    def still_claimed() -> bool:
+        asked.append(len(asked))
+        return left.pop(0)
+
+    return still_claimed, asked
+
+
+@pytest.mark.parametrize("target", ["Projects/plan.md", "Fresh/deep/new.md"])
+def test_a_claim_lost_between_the_write_and_the_commit_takes_the_note_back(repo, target):
+    """The claim is the writer's own before the write and released while the commit is being built: nothing is
+    committed under the item's name, and the vault is as it was before."""
+    head = git(repo, "rev-parse", "HEAD")
+    still_claimed, asked = answers(True, False)
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(writer._Lost):
+            v.apply(item(target=target), WHEN, still_claimed)
+    finally:
+        v.close()
+    assert len(asked) == 2  # before the write, and right before the branch would have moved
+    assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain") == ""
+    assert (repo / "Projects/plan.md").read_text(encoding="utf-8") == "# Plan\n" and not (repo / "Fresh").exists()
+
+
+def test_recovery_does_not_commit_when_the_claim_is_lost_right_before_the_branch_moves(repo):
+    """A block found in place and not committed: the claim is still the writer's when recovery asks, and gone when
+    the commit is about to be made. No commit; the note is not this run's to take back (it did not write it)."""
+    path = repo / "Projects/plan.md"
+    path.write_text("# Plan\n\n" + _block(), encoding="utf-8")
+    head = git(repo, "rev-parse", "HEAD")
+    still_claimed, asked = answers(True, False)
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(writer._Lost):
+            v.apply(item(), WHEN, still_claimed)
+    finally:
+        v.close()
+    assert len(asked) == 2 and git(repo, "rev-parse", "HEAD") == head
+    assert path.read_text(encoding="utf-8") == "# Plan\n\n" + _block()
+    assert git(repo, "status", "--porcelain") == " M Projects/plan.md\n"
+
+
+def test_a_database_that_fails_at_the_last_question_about_the_claim_leaves_no_commit_and_no_block(repo):
+    """Whether the claim is still the writer's cannot be asked (the connection is gone): the commit is not made,
+    and the note goes back, because an item nobody can vouch for must not stay written."""
+    import psycopg2
+
+    head, calls = git(repo, "rev-parse", "HEAD"), []
+
+    def still_claimed() -> bool:
+        calls.append(1)
+        if len(calls) > 1:
+            raise psycopg2.OperationalError("connection lost")
+        return True
+
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(psycopg2.OperationalError):
+            v.apply(item(), WHEN, still_claimed)
+    finally:
+        v.close()
+    assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain") == ""
+    assert (repo / "Projects/plan.md").read_text(encoding="utf-8") == "# Plan\n"
+
+
+# ----------------------------------------------- a run that stopped after its commit and before the index was put right
+
+
+class Killed(BaseException):
+    """Stands for a process that dies: nothing in the writer catches it."""
+
+
+def killed_at_the_index_step(monkeypatch) -> list[int]:
+    """The next commit stops between `update-ref` and the update of the index, once."""
+    real, done = Git._index_in_step, []
+
+    def die_once(self, mode, blob, path):
+        if not done:
+            done.append(1)
+            raise Killed()
+        return real(self, mode, blob, path)
+
+    monkeypatch.setattr(Git, "_index_in_step", die_once)
+    return done
+
+
+@pytest.mark.parametrize("target, status", [("Projects/plan.md", "MM Projects/plan.md\n"),
+                                            ("Ideas/new.md", "D  Ideas/new.md\n?? Ideas/\n")])
+def test_a_run_killed_between_the_commit_and_the_index_is_recorded_as_written(repo, monkeypatch, target, status):
+    """The branch has moved, the index has not. The next run used to compare the note with HEAD, find no
+    difference to commit and record a written and committed proposal as failed (target_uncommitted). It now finds
+    the block committed, puts the index entry of that note right, and answers with the commit. No `git reset`."""
+    done = killed_at_the_index_step(monkeypatch)
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(Killed):
+            v.apply(item(target=target), WHEN)
+        head = git(repo, "rev-parse", "HEAD").strip()
+        assert done and git(repo, "status", "--porcelain") == status  # the index still holds the note as it was
+        assert git(repo, "log", "-1", "--format=%s").strip() == "memory-gate: proposal 3 from alice"
+        assert v.plan(item(target=target)).action == "already_present"
+        again = v.apply(item(target=target), WHEN)
+    finally:
+        v.close()
+    assert again.already and again.ref == head == git(repo, "rev-parse", "HEAD").strip()
+    assert git(repo, "status", "--porcelain") == ""
+    assert git(repo, "show", f"HEAD:{target}").encode() == (repo / target).read_bytes()
+
+
+def test_an_index_that_could_not_be_updated_is_put_right_by_the_run_that_finds_the_block(repo, monkeypatch):
+    """The other way into the same state: the update of the index gave up (another git command held it), and the
+    outcome could not be recorded afterwards. The claim is still open, and the next run converges by itself."""
+    monkeypatch.setattr(writer, "INDEX_RETRY_SECONDS", 0.01)
+    (repo / ".git/index.lock").write_text("", encoding="utf-8")
+    v = Vault(repo, git=Git(repo))
+    try:
+        first = v.apply(item(), WHEN)
+        (repo / ".git/index.lock").unlink()
+        assert git(repo, "status", "--porcelain") == "MM Projects/plan.md\n"
+        again = v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert again.already and again.ref == first.ref == git(repo, "rev-parse", "HEAD").strip()
+    assert git(repo, "status", "--porcelain") == ""
+
+
+def test_a_change_a_person_staged_for_a_committed_note_is_not_taken_for_the_writers_own_index_entry(repo):
+    """The same picture for `git status` (the index differs from HEAD, the file does not), another cause: a person
+    staged a version of the note and then put the file back. What the index holds is not what the commit before
+    the block's held, so it is theirs: left as it is, and the item waits for a person (target_uncommitted)."""
+    path = repo / "Projects/plan.md"
+    v = Vault(repo, git=Git(repo))
+    try:
+        v.apply(item(), WHEN)
+        committed = path.read_bytes()
+        path.write_bytes(committed + b"Staged by a person.\n")
+        git(repo, "add", "Projects/plan.md")
+        path.write_bytes(committed)
+        staged = git(repo, "diff", "--cached")
+        with pytest.raises(Refused) as info:
+            v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert info.value.code == "target_uncommitted"
+    assert "Staged by a person." in staged and git(repo, "diff", "--cached") == staged
+
+
+@pytest.mark.parametrize("moved", [True, False], ids=["the branch had moved", "the branch had not moved"])
+def test_a_git_that_cannot_say_whether_the_branch_moved_leaves_the_note_and_the_next_run_finishes(repo, monkeypatch,
+                                                                                               moved):
+    """`update-ref` fails, and so does the look at the branch that follows. Whether the commit exists is then not
+    known: the note must not be put back (it may be committed), and the next run must end with one commit that
+    holds the block, whichever of the two happened."""
+    real_run = Git.run
+    state = {"update_ref_failed": False, "look_failed": False}
+
+    def run(self, *args, **kwargs):
+        if args[0] == "update-ref" and not state["update_ref_failed"]:
+            state["update_ref_failed"] = True
+            if moved:
+                real_run(self, *args, **kwargs)
+            raise subprocess.TimeoutExpired("git update-ref", 120)
+        if args[0] == "rev-parse" and state["update_ref_failed"] and not state["look_failed"]:
+            state["look_failed"] = True
+            raise subprocess.TimeoutExpired("git rev-parse", 120)
+        return real_run(self, *args, **kwargs)
+
+    start = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(Git, "run", run)
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(writer._CommitUnknown):
+            v.apply(item(), WHEN)
+        monkeypatch.undo()
+        assert state == {"update_ref_failed": True, "look_failed": True}
+        assert (git(repo, "rev-parse", "HEAD").strip() != start) is moved
+        written = (repo / "Projects/plan.md").read_bytes()
+        assert written.endswith(b"<!-- /memory-gate:proposal=3 -->\n")  # not put back
+        again = v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert again.already and again.ref == git(repo, "rev-parse", "HEAD").strip()
+    assert git(repo, "rev-list", "--count", "HEAD").strip() == "2" and git(repo, "status", "--porcelain") == ""
+    assert git(repo, "show", "HEAD:Projects/plan.md").encode() == written == (repo / "Projects/plan.md").read_bytes()
+
+
+def test_the_refusal_for_staged_changes_says_how_to_look_and_what_an_interrupted_run_leaves(repo):
+    """"Commit or unstage them first" was the wrong advice for the writer's own stale index entry: a commit of it
+    takes an approved block out of the note."""
+    (repo / "Projects/plan.md").write_text("# Plan\nstaged\n", encoding="utf-8")
+    git(repo, "add", "Projects/plan.md")
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(writer.WriterConfigError) as info:
+            writer._check_staged(v.git, [], v)
+        writer._check_staged(v.git, ["Projects/plan.md"], v)  # the note of an unfinished claim of this writer
+    finally:
+        v.close()
+    message = str(info.value)
+    assert "1 staged change(s)" in message and "git diff --cached" in message
+    assert "git reset -q -- <path>" in message and "interrupted" in message
+    assert "plan.md" not in message  # no path, as before
+
+
+@pytest.mark.parametrize("failure", [GitError("git diff failed with exit code 128"),
+                                     subprocess.TimeoutExpired("git diff", 120), FileNotFoundError("git")],
+                         ids=["exit code", "timeout", "no git"])
+def test_a_git_that_cannot_list_the_staged_changes_refuses_the_run_cleanly(repo, monkeypatch, failure):
+    """Outside any handler this was a traceback: it is a refused configuration, with a message and exit code 2."""
+    def run(self, *args, **kwargs):
+        raise failure
+
+    v = Vault(repo, git=Git(repo))
+    monkeypatch.setattr(Git, "run", run)
+    try:
+        with pytest.raises(writer.WriterConfigError, match="could not list the staged changes"):
+            writer._check_staged(v.git, ["Projects/plan.md"], v)
+    finally:
+        v.close()
+
+
+def test_a_git_that_cannot_name_the_vaults_folder_in_the_repository_refuses_the_run_cleanly(repo, monkeypatch):
+    """The second question of the same check (`rev-parse --show-prefix`), asked only when something is staged."""
+    (repo / "Projects/plan.md").write_text("# Plan\nstaged\n", encoding="utf-8")
+    git(repo, "add", "Projects/plan.md")
+    real_run = Git.run
+
+    def run(self, *args, **kwargs):
+        if args[0] == "rev-parse":
+            raise GitError("git rev-parse failed with exit code 128")
+        return real_run(self, *args, **kwargs)
+
+    v = Vault(repo, git=Git(repo))
+    monkeypatch.setattr(Git, "run", run)
+    try:
+        with pytest.raises(writer.WriterConfigError, match="could not list the staged changes"):
+            writer._check_staged(v.git, [], v)
+    finally:
+        v.close()
+
+
+# ------------------------------------------------------------ what `git status` is told not to look at (W-C)
+
+
+def flagged(repo: Path, how: str) -> None:
+    git(repo, "update-index", f"--{how}", "Projects/plan.md")
+
+
+@pytest.mark.parametrize("how, change", [("skip-worktree", "edited"), ("assume-unchanged", "edited"),
+                                         ("skip-worktree", "absent"), ("assume-unchanged", "absent")])
+def test_a_note_git_status_does_not_look_at_is_compared_with_the_commit_by_the_writer(repo, how, change):
+    """`git status` is silent for a path flagged skip-worktree or assume-unchanged. A person's uncommitted edit of
+    such a note went into the proposal's commit, and a tracked note missing from the folder was replaced by the
+    block alone. The writer compares the bytes it read with the commit itself."""
+    path = repo / "Projects/plan.md"
+    flagged(repo, how)
+    if change == "edited":
+        path.write_text("# Plan\nA person's edit, not committed.\n", encoding="utf-8")
+    else:
+        path.unlink()
+    assert git(repo, "status", "--porcelain") == ""  # the premise: git reports nothing
+    head = git(repo, "rev-parse", "HEAD")
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(Refused) as info:
+            v.apply(item(), WHEN)
+        assert v.plan(item()).reason.startswith("target_uncommitted:")
+    finally:
+        v.close()
+    assert info.value.code == "target_uncommitted" and git(repo, "rev-parse", "HEAD") == head
+    assert git(repo, "show", "HEAD:Projects/plan.md") == "# Plan\n"
+    if change == "edited":
+        assert path.read_text(encoding="utf-8") == "# Plan\nA person's edit, not committed.\n"
+    else:
+        assert not path.exists()
+
+
+@pytest.mark.parametrize("how", ["skip-worktree", "assume-unchanged"])
+def test_a_flagged_note_that_is_what_the_commit_holds_is_still_written_and_committed(repo, how):
+    flagged(repo, how)
+    v = Vault(repo, git=Git(repo))
+    try:
+        applied = v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert applied.ref == git(repo, "rev-parse", "HEAD").strip()
+    assert git(repo, "show", "HEAD:Projects/plan.md").encode() == (repo / "Projects/plan.md").read_bytes()
+    assert git(repo, "diff", "--cached", "--name-only") == ""
+
+
+def test_a_comparison_with_the_commit_that_fails_writes_nothing(repo, monkeypatch):
+    """The comparison is a git command of its own (`hash-object` without -w). When it fails nothing was written
+    yet, so there is nothing to put back: the run records git_failed for a GitError that leaves apply()."""
+    real_run = Git.run
+
+    def run(self, *args, **kwargs):
+        if args[0] == "hash-object" and "-w" not in args:
+            raise GitError("git hash-object failed with exit code 128")
+        return real_run(self, *args, **kwargs)
+
+    head = git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(Git, "run", run)
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(GitError):
+            v.apply(item(), WHEN)
+        assert v.plan(item()).reason.startswith("git_failed:")
+    finally:
+        v.close()
+    monkeypatch.undo()
+    assert (repo / "Projects/plan.md").read_text(encoding="utf-8") == "# Plan\n"
+    assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain") == ""
+
+
+# ------------------------------------------------------------------ the branch the commit lands on (W-D)
+
+
+def test_head_switched_to_another_branch_at_the_same_commit_fails_and_restores(repo, monkeypatch):
+    """`update-ref HEAD new old` compares commit ids. With two branches at one commit, a HEAD switched between the
+    checks and the commit passed that comparison, and the commit landed on a branch the writer never looked at."""
+    git(repo, "branch", "other")
+    head = git(repo, "rev-parse", "HEAD").strip()
+    done = after_the_write(monkeypatch, lambda: git(repo, "symbolic-ref", "HEAD", "refs/heads/other"))
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(Refused) as info:
+            v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert done and info.value.code == "git_failed"
+    assert git(repo, "symbolic-ref", "HEAD").strip() == "refs/heads/other"
+    assert git(repo, "rev-parse", "main").strip() == head == git(repo, "rev-parse", "other").strip()
+    assert (repo / "Projects/plan.md").read_text(encoding="utf-8") == "# Plan\n"
+    assert git(repo, "status", "--porcelain") == ""
+
+
+def test_recovery_does_not_commit_onto_a_branch_head_was_switched_to(repo):
+    """The same for a block found in place: the commit that recovery makes is tied to the branch it started on."""
+    git(repo, "branch", "other")
+    head = git(repo, "rev-parse", "HEAD").strip()
+    path = repo / "Projects/plan.md"
+    path.write_text("# Plan\n\n" + _block(), encoding="utf-8")
+    switched = []
+
+    def still_claimed() -> bool:  # asked after the branch was read: someone switches right then
+        if not switched:
+            switched.append(git(repo, "symbolic-ref", "HEAD", "refs/heads/other"))
+        return True
+
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(Refused) as info:
+            v.apply(item(), WHEN, still_claimed)
+    finally:
+        v.close()
+    assert switched and info.value.code == "git_failed"
+    assert git(repo, "rev-parse", "main").strip() == head == git(repo, "rev-parse", "other").strip()
+    assert path.read_text(encoding="utf-8") == "# Plan\n\n" + _block()
+
+
+def test_a_detached_head_is_committed_to_as_before(repo):
+    git(repo, "checkout", "-q", "--detach")
+    main = git(repo, "rev-parse", "main").strip()
+    assert Git(repo).branch() == "detached"
+    v = Vault(repo, git=Git(repo))
+    try:
+        applied = v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert applied.ref == git(repo, "rev-parse", "HEAD").strip() != main == git(repo, "rev-parse", "main").strip()
+    assert git(repo, "status", "--porcelain") == ""
+
+
+def test_the_branch_is_named_in_full(repo):
+    assert Git(repo).branch() == "refs/heads/main"
+
+
+# ---------------------------------------------------------- recovery: only the writer's own bytes, only a commit (W-E)
+
+
+@pytest.mark.parametrize("between", ["\n\n", "\n\n\n", ""], ids=["two newlines", "three newlines", "none"])
+def test_a_recovered_block_is_committed_only_after_the_separator_the_writer_puts_there(repo, between):
+    """After '# Plan\\n' the writer appends one newline and the block. Any other number of newlines before the
+    block was typed by someone: it is a difference of its own, and not this proposal's to commit."""
+    path = repo / "Projects/plan.md"
+    text = "# Plan\n" + between + _block()
+    path.write_text(text, encoding="utf-8")
+    head = git(repo, "rev-parse", "HEAD")
+    v = Vault(repo, git=Git(repo))
+    try:
+        if not between:  # the block's first line is then not a line of its own after a blank one: still found
+            assert writer.find_block(text, 3, "Added text.", "alice") is True
+        with pytest.raises(Refused) as info:
+            v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert info.value.code == "target_uncommitted"
+    assert git(repo, "rev-parse", "HEAD") == head and path.read_text(encoding="utf-8") == text
+
+
+def test_a_recovered_new_note_with_a_newline_before_the_block_is_not_committed(repo):
+    new = repo / "Ideas/new.md"
+    new.parent.mkdir()
+    new.write_text("\n" + _block(pid=4, body="A new idea."), encoding="utf-8")
+    head = git(repo, "rev-parse", "HEAD")
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(Refused) as info:
+            v.apply(item(target="Ideas/new.md", pid=4, body="A new idea."), WHEN)
+    finally:
+        v.close()
+    assert info.value.code == "target_uncommitted" and git(repo, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("command", ["log", "ls-tree", "hash-object"])
+def test_a_git_that_fails_while_looking_for_a_committed_block_is_git_failed_not_written(repo, monkeypatch, command):
+    """The block is in the note and committed. A `git log` that failed was answered with "sha256:<hash of the
+    file>" as the reference: the item was recorded as written with something that is no commit."""
+    v = Vault(repo, git=Git(repo))
+    try:
+        first = v.apply(item(), WHEN)
+        real_run = Git.run
+
+        def run(self, *args, **kwargs):
+            if args[0] == command:
+                raise GitError(f"git {command} failed with exit code 128")
+            return real_run(self, *args, **kwargs)
+
+        monkeypatch.setattr(Git, "run", run)
+        v.git = Git(repo)  # nothing remembered from the first write
+        with pytest.raises(Refused) as info:
+            v.apply(item(), WHEN)
+        monkeypatch.undo()
+        again = v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert info.value.code == "git_failed"
+    assert again.already and again.ref == first.ref and not again.ref.startswith("sha256:")
+
+
+def test_a_git_that_cannot_read_the_committed_note_does_not_take_it_for_a_new_one(repo, monkeypatch):
+    """The block is in the note and not committed. `git show` failing used to read as "the commit does not have
+    this note": the whole note was then compared with nothing. A failure is git_failed."""
+    path = repo / "Projects/plan.md"
+    path.write_text("# Plan\n\n" + _block(), encoding="utf-8")
+    head = git(repo, "rev-parse", "HEAD")
+    real_run = Git.run
+
+    def run(self, *args, **kwargs):
+        if args[0] == "cat-file":
+            raise GitError("git cat-file failed with exit code 128")
+        return real_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(Git, "run", run)
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(Refused) as info:
+            v.apply(item(), WHEN)
+    finally:
+        v.close()
+    assert info.value.code == "git_failed" and git(repo, "rev-parse", "HEAD") == head
+
+
+def test_committed_bytes_tells_a_path_that_is_not_in_the_commit_from_a_git_that_failed(repo, monkeypatch):
+    g = Git(repo)
+    head = git(repo, "rev-parse", "HEAD").strip()
+    assert g.committed_bytes(head, "Projects/plan.md") == b"# Plan\n"
+    assert g.committed_bytes(head, "Projects/not-there.md") is None and g.committed_bytes(None, "x.md") is None
+    with pytest.raises(GitError):
+        g.committed_bytes("0" * 40, "Projects/plan.md")  # no such commit: a failure, not "not there"
+    monkeypatch.setattr(Git, "run", lambda self, *a, **k: (_ for _ in ()).throw(GitError("git failed")))
+    with pytest.raises(GitError):
+        Git(repo).committed_bytes(head, "Projects/plan.md")
+
+
+@pytest.mark.parametrize("content", ["the block alone", "text and the block"])
+def test_an_ignored_note_that_holds_the_block_is_refused_like_a_new_note_there(repo, content):
+    """`git status` says nothing about an ignored file, so recovery took the note for committed and recorded the
+    item as written, with a reference that was no commit. The normal path refuses a note at an ignored path
+    (git_failed): so does recovery."""
+    (repo / ".gitignore").write_text("Private/\n", encoding="utf-8")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore")
+    note = repo / "Private/diary.md"
+    note.parent.mkdir()
+    text = ("" if content == "the block alone" else "Dear diary.\n\n") + _block()
+    note.write_text(text, encoding="utf-8")
+    head = git(repo, "rev-parse", "HEAD")
+    assert git(repo, "status", "--porcelain") == ""
+    v = Vault(repo, git=Git(repo))
+    try:
+        with pytest.raises(Refused) as info:
+            v.apply(item(target="Private/diary.md"), WHEN)
+    finally:
+        v.close()
+    assert info.value.code == "git_failed"
+    assert git(repo, "rev-parse", "HEAD") == head and note.read_text(encoding="utf-8") == text
+
+
+# ------------------------------------------------------------- git by default: only when git can be asked (W-F)
+
+
+@pytest.fixture
+def no_repository_above(tmp_path):
+    if writer._git_entry_above(tmp_path):
+        pytest.skip("the temporary folder of this test run is itself below a .git entry")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    return plain
+
+
+def test_without_a_repository_the_default_stays_no_git_also_when_git_is_missing(no_repository_above):
+    assert writer._use_git(no_repository_above, None) is False
+    assert writer._use_git(no_repository_above, None, "no-such-git-command") is False
+    assert writer._use_git(no_repository_above, False, "no-such-git-command") is False
+
+
+def test_a_work_tree_is_detected_and_used_by_default(repo):
+    assert writer._use_git(repo, None) is True and writer._use_git(repo, True) is True
+    (repo / "Deeper/still").mkdir(parents=True)
+    assert writer._use_git(repo / "Deeper/still", None) is True
+    assert writer._use_git(repo, False) is False
+
+
+@pytest.mark.parametrize("where", ["the vault", "a folder above it"])
+def test_a_git_that_is_missing_refuses_the_run_of_a_vault_under_git(repo, where):
+    """"git is not installed" used to be answered like "this is no repository": the vault was written without one
+    commit, and nothing said so."""
+    vault = repo if where == "the vault" else repo / "Projects"
+    with pytest.raises(writer.WriterConfigError) as info:
+        writer._use_git(vault, None, "no-such-git-command")
+    assert "--no-git" in str(info.value) and ".git entry" in str(info.value)
+    assert writer._use_git(vault, False, "no-such-git-command") is False  # said in so many words: no commits
+    with pytest.raises(writer.WriterConfigError, match="--git was given"):
+        writer._use_git(vault, True, "no-such-git-command")
+    # The run itself: refused before it connects to anything.
+    with pytest.raises(writer.WriterConfigError, match="--no-git"):
+        writer.run_writer("postgresql://nobody@not-used.invalid/none", vault, git_executable="no-such-git-command")
+
+
+@pytest.mark.parametrize("failure", [subprocess.TimeoutExpired("git rev-parse", 120), OSError("exec failed")],
+                         ids=["timeout", "os error"])
+def test_a_git_that_cannot_be_asked_refuses_the_run_of_a_vault_under_git(repo, monkeypatch, failure):
+    def run(self, *args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(Git, "run", run)
+    with pytest.raises(writer.WriterConfigError, match="--no-git"):
+        writer._use_git(repo, None)
+
+
+def test_a_repository_git_refuses_to_read_refuses_the_run(no_repository_above):
+    """What a work tree owned by another user looks like to the writer (git answers "dubious ownership" and exit
+    code 128), made here with a `.git` entry that git cannot read: the entry is there, git says no."""
+    (no_repository_above / ".git").write_text("gitdir: /nonexistent/memory-gate-test\n", encoding="utf-8")
+    assert not Git.detect(no_repository_above)
+    with pytest.raises(writer.WriterConfigError, match="--no-git"):
+        writer._use_git(no_repository_above, None)
+    assert writer._use_git(no_repository_above, False) is False
+
+
+def test_the_command_line_answers_a_missing_git_with_exit_code_2(repo, monkeypatch, caplog):
+    monkeypatch.setattr(writer.shutil, "which", lambda name: None)
+    env = {"MG_WRITER_DSN": "postgresql://nobody@not-used.invalid/none", "MG_VAULT_DIR": str(repo)}
+    with caplog.at_level("ERROR", logger="memory_gate.writer"):
+        assert writer.main([], env) == 2
+    assert "--no-git" in caplog.text and str(repo) not in caplog.text

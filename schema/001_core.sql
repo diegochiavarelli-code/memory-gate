@@ -9,7 +9,8 @@
 --   * mg_reader  : may SELECT only mg.readable_notes and call mg.search; sees a note only if the connecting
 --                  login role is a member of mg_scope_<scope of the note>.
 --   * mg_sync    : may INSERT/UPDATE/DELETE mg.notes (plus mg.upsert_note), read mg.scopes and the key
---                  columns of mg.notes (never title, content or tsv).
+--                  columns of mg.notes (never title, content or tsv), and call the two functions a written
+--                  row needs (mg.search_config, mg.folder_key).
 --   * mg_scope_* : marker roles, no privileges of their own; membership grants visibility of one scope.
 -- Nobody but the owner has direct SELECT on mg.notes.
 
@@ -24,20 +25,66 @@ REVOKE ALL ON SCHEMA mg FROM PUBLIC;
 
 -- Project roles. They are group roles: never LOGIN, never privileged. Re-asserted on every run so that a manual
 -- change (for example ALTER ROLE mg_reader LOGIN) is undone by re-applying the schema.
+-- The reset names only the attributes the group really has. On PostgreSQL 16+ a role that is not a superuser may
+-- not name SUPERUSER in ALTER ROLE at all, not even as NOSUPERUSER, and may name CREATEDB, REPLICATION or BYPASSRLS
+-- only when it has that attribute itself: one statement that named all six failed for a dedicated CREATEROLE owner
+-- whenever it had anything to undo, a plain LOGIN included. An attribute this role may not take away stops the
+-- file with a message that says who can; nothing is left half-reset (the file is one transaction).
 DO $$
 DECLARE
-  r text;
+  r         text;
+  v_me      pg_catalog.pg_roles;
+  v_group   pg_catalog.pg_roles;
+  v_reset   text[];
+  v_refused text[];
 BEGIN
+  SELECT m.* INTO STRICT v_me FROM pg_catalog.pg_roles m WHERE m.rolname = current_user;
   FOREACH r IN ARRAY ARRAY['mg_reader', 'mg_sync', 'mg_proposer', 'mg_approver', 'mg_writer'] LOOP
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = r) THEN
       EXECUTE format('CREATE ROLE %I NOLOGIN', r);
     END IF;
-    -- Only when an attribute differs: on PostgreSQL 16+ only a superuser may name SUPERUSER, REPLICATION or
-    -- BYPASSRLS in ALTER ROLE, and a dedicated CREATEROLE owner must be able to re-apply the schema.
-    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles
-                WHERE rolname = r
-                  AND (rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)) THEN
-      EXECUTE format('ALTER ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', r);
+    SELECT g.* INTO STRICT v_group FROM pg_catalog.pg_roles g WHERE g.rolname = r;
+    v_reset := array_remove(ARRAY[CASE WHEN v_group.rolcanlogin THEN 'NOLOGIN' END,
+                                  CASE WHEN v_group.rolsuper THEN 'NOSUPERUSER' END,
+                                  CASE WHEN v_group.rolcreatedb THEN 'NOCREATEDB' END,
+                                  CASE WHEN v_group.rolcreaterole THEN 'NOCREATEROLE' END,
+                                  CASE WHEN v_group.rolreplication THEN 'NOREPLICATION' END,
+                                  CASE WHEN v_group.rolbypassrls THEN 'NOBYPASSRLS' END], NULL);
+    -- What the role applying this file may not take away: a role with SUPERUSER can be altered by a superuser
+    -- only, and each of the other three by a role that has the same attribute.
+    v_refused := array_remove(ARRAY[CASE WHEN v_group.rolsuper THEN 'SUPERUSER' END,
+                                    CASE WHEN v_group.rolcreatedb AND NOT v_me.rolcreatedb THEN 'CREATEDB' END,
+                                    CASE WHEN v_group.rolreplication AND NOT v_me.rolreplication THEN 'REPLICATION' END,
+                                    CASE WHEN v_group.rolbypassrls AND NOT v_me.rolbypassrls THEN 'BYPASSRLS' END],
+                              NULL);
+    IF cardinality(v_refused) > 0 AND NOT v_me.rolsuper THEN
+      -- The name is one of the five written above, and the attributes are keywords: both are safe to print.
+      RAISE EXCEPTION 'group role % has %, which the role applying the schema may not take away',
+        r, array_to_string(v_refused, ', ')
+        USING ERRCODE = 'insufficient_privilege',
+              CONSTRAINT = 'group_role_attributes',  -- no such constraint: a name memory-gate-admin recognises
+              DETAIL = 'A group role of Memory Gate is NOLOGIN and has none of SUPERUSER, CREATEDB, CREATEROLE, '
+                       'REPLICATION, BYPASSRLS. Nothing was changed.',
+              HINT = format('A superuser must clear it: ALTER ROLE %I %s; then apply the schema again.', r,
+                            array_to_string(v_reset, ' '));
+    END IF;
+    -- PostgreSQL 16 and later let a role that is not a superuser alter another one only when it holds the admin
+    -- option on it (CREATEROLE alone no longer does), which a dedicated owner has on the groups it created, not
+    -- on groups a superuser created before it. Say so instead of a bare "permission denied to alter role".
+    IF cardinality(v_reset) > 0 AND NOT v_me.rolsuper
+       AND pg_catalog.current_setting('server_version_num')::int >= 160000
+       AND NOT pg_catalog.pg_has_role(current_user, v_group.oid, 'MEMBER WITH ADMIN OPTION') THEN
+      RAISE EXCEPTION 'group role % must be reset (%), and the role applying the schema holds no admin option on it',
+        r, array_to_string(v_reset, ' ')
+        USING ERRCODE = 'insufficient_privilege',
+              CONSTRAINT = 'group_role_attributes',
+              DETAIL = 'A group role of Memory Gate is NOLOGIN and has none of SUPERUSER, CREATEDB, CREATEROLE, '
+                       'REPLICATION, BYPASSRLS. Nothing was changed.',
+              HINT = format('A superuser must clear it: ALTER ROLE %I %s; then apply the schema again.', r,
+                            array_to_string(v_reset, ' '));
+    END IF;
+    IF cardinality(v_reset) > 0 THEN
+      EXECUTE format('ALTER ROLE %I %s', r, array_to_string(v_reset, ' '));
     END IF;
   END LOOP;
 END
@@ -131,6 +178,24 @@ CREATE INDEX IF NOT EXISTS notes_scope_idx ON mg.notes (scope);
 COMMENT ON TABLE mg.notes IS
   'Copy of the vault. No direct access for consumers: read through mg.readable_notes. '
   'tsv and content_hash are always recomputed by trigger notes_derive.';
+
+-- The folder of a path, in the form in which two spellings of one folder are the same text: everything before
+-- the last '/', brought to NFC and then lower-cased (the order and the limits of mg.category in 002_proposals.sql:
+-- lower() follows the locale of the database). A path without '/' is in the root of the vault, whose key is the
+-- empty string. Automatic approval asks it of a target and of the notes (mg.folder_reserved in 003_outcomes.sql):
+-- "does the folder this text lands in hold a note that is not public?".
+-- IMMUTABLE, because an index is built on it: after a change of its body, REINDEX INDEX mg.notes_folder_key_idx.
+-- It is evaluated for every row written to mg.notes, as the role that writes the row: that is why mg_sync, which
+-- holds INSERT and UPDATE on the table, is granted EXECUTE on it below (as on mg.search_config, which the trigger
+-- notes_derive calls). It reads nothing: it is a function of its argument alone.
+CREATE OR REPLACE FUNCTION mg.folder_key(p_path text)
+RETURNS text
+LANGUAGE sql IMMUTABLE SECURITY INVOKER
+SET search_path = pg_catalog, mg, pg_temp
+AS $$
+  SELECT lower(normalize(coalesce(substring(p_path from '^(.*)/'), ''), NFC))
+$$;
+CREATE INDEX IF NOT EXISTS notes_folder_key_idx ON mg.notes (mg.folder_key(path));
 
 -- Derived columns, recomputed on every insert and update: the caller cannot supply a wrong hash or index.
 -- After changing settings.search_config, rebuild the index with: UPDATE mg.notes SET content = content;
@@ -256,7 +321,7 @@ $$;
 -- Privileges: start from nothing for PUBLIC and for every project role, then grant the minimum.
 REVOKE ALL ON mg.settings, mg.scopes, mg.notes, mg.readable_notes
   FROM PUBLIC, mg_reader, mg_sync, mg_proposer, mg_approver, mg_writer;
-REVOKE ALL ON FUNCTION mg.scope_add(text, text), mg.search_config(), mg.notes_derive(),
+REVOKE ALL ON FUNCTION mg.scope_add(text, text), mg.search_config(), mg.folder_key(text), mg.notes_derive(),
   mg.upsert_note(text, text, text, text, timestamptz), mg.can_read(text), mg.search(text, integer)
   FROM PUBLIC, mg_reader, mg_sync, mg_proposer, mg_approver, mg_writer;
 REVOKE ALL ON SCHEMA mg FROM mg_reader, mg_sync, mg_proposer, mg_approver, mg_writer;
@@ -268,10 +333,13 @@ GRANT EXECUTE ON FUNCTION mg.can_read(text), mg.search(text, integer), mg.search
 
 -- The sync role writes notes. Column SELECT on the key columns is needed for UPDATE/DELETE ... WHERE path = ...
 -- and lets it skip unchanged notes by hash; it never reads title, content or tsv. For upserts it uses
--- mg.upsert_note (ON CONFLICT DO UPDATE with EXCLUDED.content would need SELECT on content).
+-- mg.upsert_note (ON CONFLICT DO UPDATE with EXCLUDED.content would need SELECT on content). mg.search_config and
+-- mg.folder_key are what a row written to mg.notes has evaluated as the writing role: the first by the trigger
+-- notes_derive, the second by the index notes_folder_key_idx.
 GRANT INSERT, UPDATE, DELETE ON mg.notes TO mg_sync;
 GRANT SELECT (path, scope, content_hash, modified_at, synced_at) ON mg.notes TO mg_sync;
 GRANT SELECT ON mg.scopes TO mg_sync;
-GRANT EXECUTE ON FUNCTION mg.search_config(), mg.upsert_note(text, text, text, text, timestamptz) TO mg_sync;
+GRANT EXECUTE ON FUNCTION mg.search_config(), mg.folder_key(text),
+  mg.upsert_note(text, text, text, text, timestamptz) TO mg_sync;
 
 COMMIT;

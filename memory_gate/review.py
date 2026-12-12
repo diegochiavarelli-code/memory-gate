@@ -25,9 +25,11 @@ proposal is shown with every line prefixed by '| ', so it cannot imitate the lin
 No line of `list`, `show` and `unwritten` is left to the terminal to wrap, the tool's own lines included: `show`
 cuts fields and text into rows that carry a mark of their own, `list` and `unwritten` cut every row of their
 tables at the terminal's width (a cut row ends with '...'), all measured in terminal columns, not characters. The
-width is the terminal's, at most 200 columns, 80 when the output is not a terminal (the COLUMNS environment
-variable, when set, is taken instead: a script that reads the tables can ask for wider ones with it). On a
-terminal narrower than 40 columns the three commands refuse to print (exit code 1): there is no room to do this.
+width is the terminal's own, at most 200 columns. On a terminal the COLUMNS environment variable can only make it
+narrower: a larger value (exported in a shell profile, or left from a wider window) would bring back the rows that
+the terminal wraps. When the output is not a terminal the width is COLUMNS when it is set and 80 otherwise: a
+script that reads the tables can ask for wider ones with it. On a terminal narrower than 40 columns the three
+commands refuse to print (exit code 1): there is no room to do this.
 
 When the output stream is not UTF-8 (a Latin-1 or C locale), everything that comes from a proposal is shown in
 ASCII: each character outside it as an escape such as \\u00e9, made before the rows are measured. Left to the
@@ -44,8 +46,9 @@ import codecs
 import io
 import logging
 import os
-import shutil
+import re
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -109,12 +112,77 @@ def _is_utf8(encoding: Any) -> bool:
         return False
 
 
+def _real_columns() -> int | None:
+    """How many columns the terminal that standard output goes to has, asked of the terminal itself. None when
+    standard output is not a terminal (a pipe, a file, a stream without a descriptor) or the terminal does not
+    say (some report 0)."""
+    try:
+        fd = sys.stdout.fileno()
+        if not os.isatty(fd):
+            return None
+        reported = os.get_terminal_size(fd).columns
+    except (AttributeError, ValueError, OSError):
+        return None
+    return reported if reported > 0 else None
+
+
+def _columns_variable() -> int | None:
+    """The COLUMNS environment variable as a number of columns, None when it is not set to one."""
+    try:
+        value = int(os.environ.get("COLUMNS", ""))
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
 def _terminal_width() -> int | None:
-    """The width to print for, in columns: the terminal's, at most MAX_COLUMNS, 80 when the output is not a
-    terminal. None when the terminal is narrower than MIN_COLUMNS: rows cut for a wider one would be wrapped by
-    it, and what a consumer wrote would start rows at the left margin."""
-    reported = shutil.get_terminal_size((80, 24)).columns
+    """The width to print for, in columns, at most MAX_COLUMNS. None when it is narrower than MIN_COLUMNS: rows cut
+    for a wider terminal would be wrapped by this one, and what a consumer wrote would start rows at the left
+    margin.
+
+    On a terminal: its own width, and COLUMNS only when that is smaller. shutil.get_terminal_size() lets COLUMNS
+    win, and a shell that exports it (or a value left from a wider window) then made this tool cut its rows for a
+    terminal that is not there: every row longer than the real one was wrapped, which is what the cutting is for.
+    Not on a terminal: COLUMNS when set, 80 otherwise, as before. Nothing wraps a line written to a pipe or a
+    file, and a script may ask for wide tables."""
+    real, asked = _real_columns(), _columns_variable()
+    if real is None:
+        reported = asked or 80
+    else:
+        reported = real if asked is None else min(real, asked)
     return None if reported < MIN_COLUMNS else min(reported, MAX_COLUMNS)
+
+
+# What terminal.neutralise() writes for a character it hides: a backslash, then xHH, uHHHH or UHHHHHHHH with the
+# digits in lower case. A proposal can hold these very characters, and on screen the two cannot be told apart.
+_ESCAPE_LOOK_ALIKE = re.compile(r"\\(?:x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})")
+# Combining marks that are drawn across the letter before them (canonical combining class 1, Overlay: strokes,
+# slashes, the vertical and ring overlays), on top of the enclosing ones (category Me: circles, squares, keycaps).
+# Both are recognised from the Unicode data of the running Python, not from a list. A struck or boxed letter can
+# read as another letter, or as deleted text.
+_OVERLAY_CLASS = 1
+MARK_STACK = 3  # this many combining marks on one character, or more, is announced
+
+
+def escape_look_alikes(*texts: str | None) -> int:
+    """How many pieces of the texts are spelled like one of this tool's escapes, with characters of their own."""
+    return sum(len(_ESCAPE_LOOK_ALIKE.findall(text)) for text in texts if text)
+
+
+def covering_marks(*texts: str | None) -> tuple[int, int]:
+    """(combining marks that overlay or enclose the character before them, characters that carry MARK_STACK or
+    more combining marks) in the texts."""
+    covering = stacks = 0
+    for text in texts:
+        run = 0
+        for ch in text or "":
+            category = unicodedata.category(ch)
+            if category == "Me" or unicodedata.combining(ch) == _OVERLAY_CLASS:
+                covering += 1
+            run = run + 1 if category in ("Mn", "Me") else 0
+            if run == MARK_STACK:
+                stacks += 1
+    return covering, stacks
 
 
 def _table(headers: Sequence[str], rows: Sequence[Sequence[str]], width: int,
@@ -268,11 +336,34 @@ class Reviewer:
             self._row("note", (
                 "the database has no note at this path (a new note, or one not copied yet): the scope it will get "
                 "is decided by the sync's rules for this path, which this tool does not know"), width)
+        if scope is None and row.get("target_folder_reserved") is True:
+            # What the database does know about a note that is not there yet: its neighbours. (A column of the
+            # two queue views; a row without it, from a schema that has not got it, says nothing here.)
+            self._row("warning", (
+                "the folder of the target holds notes in a scope other than 'public': a new note there may be "
+                "given that scope by the sync"), width)
         hidden = hidden_count(body)
         if hidden:
             self._row("warning", (
                 f"the text contains {hidden} invisible or control character(s), shown below as escapes such as "
                 "\\u200b or \\U000e0041: a person does not see them, a language model does"), width)
+        shown_fields = (body, row.get("target_path"), row.get("source"))
+        look_alikes = escape_look_alikes(*shown_fields)
+        if look_alikes:
+            self._row("warning", (
+                f"{look_alikes} literal sequence(s) that look like this tool's escapes (a backslash, then x, u or "
+                "U and hexadecimal digits) in the text, the target path or the source: where one appears, the "
+                "proposal may hold the backslash, the letter and the digits themselves, or the hidden character. "
+                "This tool shows both the same way"), width)
+        covering, stacks = covering_marks(*shown_fields)
+        if covering or stacks:
+            found = ([f"{covering} combining mark(s) that strike through or enclose the character before them"]
+                     if covering else [])
+            found += [f"{stacks} character(s) that carry {MARK_STACK} or more combining marks"] if stacks else []
+            self._row("warning", (
+                " and ".join(found) + ", in the text, the target path or the source: a terminal may draw such "
+                "marks over the characters around them or leave them out, so what is read here may not be what "
+                "the note will show"), width)
         if contains_marker(body):
             self._row("warning", (f"the text contains the reserved marker '{MARKER}' or the heading of a writer's "
                                   "block: the writer will refuse it"), width)

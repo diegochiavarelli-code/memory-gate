@@ -15,18 +15,59 @@
 
 BEGIN;
 
--- The group role, created and re-asserted like the five of 001_core.sql.
+-- The group role, created and re-asserted like the five of 001_core.sql: the reset names only the attributes the
+-- group really has, and an attribute that the role applying this file may not take away stops the file with a
+-- message that says who can (the reasons are in 001_core.sql).
 DO $$
+DECLARE
+  v_me      pg_catalog.pg_roles;
+  v_group   pg_catalog.pg_roles;
+  v_reset   text[];
+  v_refused text[];
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'mg_notifier') THEN
     CREATE ROLE mg_notifier NOLOGIN;
   END IF;
-  -- Only when an attribute differs: on PostgreSQL 16+ only a superuser may name SUPERUSER, REPLICATION or
-  -- BYPASSRLS in ALTER ROLE, and a dedicated CREATEROLE owner must be able to re-apply the schema.
-  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles
-              WHERE rolname = 'mg_notifier'
-                AND (rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)) THEN
-    ALTER ROLE mg_notifier NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+  SELECT m.* INTO STRICT v_me FROM pg_catalog.pg_roles m WHERE m.rolname = current_user;
+  SELECT g.* INTO STRICT v_group FROM pg_catalog.pg_roles g WHERE g.rolname = 'mg_notifier';
+  v_reset := array_remove(ARRAY[CASE WHEN v_group.rolcanlogin THEN 'NOLOGIN' END,
+                                CASE WHEN v_group.rolsuper THEN 'NOSUPERUSER' END,
+                                CASE WHEN v_group.rolcreatedb THEN 'NOCREATEDB' END,
+                                CASE WHEN v_group.rolcreaterole THEN 'NOCREATEROLE' END,
+                                CASE WHEN v_group.rolreplication THEN 'NOREPLICATION' END,
+                                CASE WHEN v_group.rolbypassrls THEN 'NOBYPASSRLS' END], NULL);
+  v_refused := array_remove(ARRAY[CASE WHEN v_group.rolsuper THEN 'SUPERUSER' END,
+                                  CASE WHEN v_group.rolcreatedb AND NOT v_me.rolcreatedb THEN 'CREATEDB' END,
+                                  CASE WHEN v_group.rolreplication AND NOT v_me.rolreplication THEN 'REPLICATION' END,
+                                  CASE WHEN v_group.rolbypassrls AND NOT v_me.rolbypassrls THEN 'BYPASSRLS' END],
+                            NULL);
+  IF cardinality(v_refused) > 0 AND NOT v_me.rolsuper THEN
+    RAISE EXCEPTION 'group role mg_notifier has %, which the role applying the schema may not take away',
+      array_to_string(v_refused, ', ')
+      USING ERRCODE = 'insufficient_privilege',
+            CONSTRAINT = 'group_role_attributes',  -- no such constraint: a name memory-gate-admin recognises
+            DETAIL = 'A group role of Memory Gate is NOLOGIN and has none of SUPERUSER, CREATEDB, CREATEROLE, '
+                     'REPLICATION, BYPASSRLS. Nothing was changed.',
+            HINT = format('A superuser must clear it: ALTER ROLE mg_notifier %s; then apply the schema again.',
+                          array_to_string(v_reset, ' '));
+  END IF;
+  -- PostgreSQL 16 and later let a role that is not a superuser alter another one only when it holds the admin
+  -- option on it (CREATEROLE alone no longer does), which a dedicated owner has on the groups it created, not on
+  -- groups a superuser created before it. Say so instead of a bare "permission denied to alter role".
+  IF cardinality(v_reset) > 0 AND NOT v_me.rolsuper
+     AND pg_catalog.current_setting('server_version_num')::int >= 160000
+     AND NOT pg_catalog.pg_has_role(current_user, v_group.oid, 'MEMBER WITH ADMIN OPTION') THEN
+    RAISE EXCEPTION 'group role mg_notifier must be reset (%), and the role applying the schema holds no admin '
+                    'option on it', array_to_string(v_reset, ' ')
+      USING ERRCODE = 'insufficient_privilege',
+            CONSTRAINT = 'group_role_attributes',
+            DETAIL = 'A group role of Memory Gate is NOLOGIN and has none of SUPERUSER, CREATEDB, CREATEROLE, '
+                     'REPLICATION, BYPASSRLS. Nothing was changed.',
+            HINT = format('A superuser must clear it: ALTER ROLE mg_notifier %s; then apply the schema again.',
+                          array_to_string(v_reset, ' '));
+  END IF;
+  IF cardinality(v_reset) > 0 THEN
+    EXECUTE format('ALTER ROLE mg_notifier %s', array_to_string(v_reset, ' '));
   END IF;
 END
 $$;

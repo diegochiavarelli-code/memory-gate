@@ -86,7 +86,7 @@ target path a category when the proposal is made:
 | Category | Effect |
 |---|---|
 | `needs_approval` (default) | the proposal waits for a person |
-| `auto_approve` | the proposal of a consumer that reads nothing but `public` and is no more than a consumer goes straight to the write queue, decided by `policy`, unless its target is a note the database holds in another scope; every other proposal waits for a person |
+| `auto_approve` | the proposal of a consumer that reads nothing but `public` and is no more than a consumer goes straight to the write queue, decided by `policy`, unless the folder of its target holds a note the database keeps in another scope (asked again when the writer claims it: `policy_recheck`); every other proposal waits for a person |
 | `forbidden` | `mg.propose()` fails with `MG403` |
 
 ### Outcomes and their states

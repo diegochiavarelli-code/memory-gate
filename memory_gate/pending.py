@@ -47,7 +47,7 @@ import psycopg2.extensions
 
 from .roles import NotAMember, RoleRefused, connect, db_error
 from .roles import vet_role as roles_vet_role
-from .terminal import neutralise
+from .terminal import cut, neutralise
 
 log = logging.getLogger("memory_gate.pending")
 
@@ -57,7 +57,7 @@ EXIT_NONE, EXIT_ERROR, EXIT_CONFIG, EXIT_PENDING = 0, 1, 2, 10
 ENV_DSN = "MG_PENDING_DSN"
 MAX_MINUTES = 2**31 - 1  # the function takes an integer
 SHOWN_CONSUMERS = 8  # the line is read in a notification: the rest are summed up
-NAME_WIDTH = 64  # a role name is at most 63 bytes; neutralised, a hostile one could be several times that
+NAME_WIDTH = 64  # terminal columns. A role name is at most 63 bytes; neutralised, a hostile one is several times that
 INSUFFICIENT_PRIVILEGE, UNDEFINED_FUNCTION = "42501", "42883"
 
 
@@ -73,9 +73,10 @@ def _plural(n: int, word: str) -> str:
 
 
 def _name(consumer: str) -> str:
-    """A consumer's role name as one piece of a terminal line: neutralised, and cut when it is very long."""
-    shown = neutralise(consumer, single_line=True)
-    return shown if len(shown) <= NAME_WIDTH else shown[: NAME_WIDTH - 3] + "..."
+    """A consumer's role name as one piece of a terminal line: neutralised, and cut when it is very long. Cut by
+    terminal columns, like the review tool cuts (terminal.cut), not by characters: a name of fullwidth letters or
+    emoji takes two columns for each, and was let through at twice the width meant here."""
+    return cut(neutralise(consumer, single_line=True), NAME_WIDTH)
 
 
 def _iso(value: datetime) -> str:

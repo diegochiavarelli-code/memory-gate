@@ -494,3 +494,184 @@ def test_hostile_names_in_debug_lines_of_a_run_are_neutralised(db, tmp_path, cap
     messages = [r.getMessage() for r in caplog.records]
     assert "inserted: plan\\u202egnp.md" in messages and "deleted: gone\\u200b\\u202e.md" in messages
     assert all(m.isprintable() for m in messages)
+
+
+# ---------------------------------------------------------------- the scope map is the one read under the lock
+# A run reads the scopes file when it starts and takes the lock later. Between the two another run, started with a
+# newer file, may have written: the first then applied the old scopes on top of the new ones. With `reload` the
+# map is read again once the lock is held, and that one is applied.
+
+
+def _scopes_in_db(db):
+    return db.run("admin", "SELECT path, scope FROM mg.notes ORDER BY path")
+
+
+def test_the_scope_map_applied_is_the_one_read_after_the_lock(db, tmp_path, caplog):
+    _write(tmp_path, "Deals/offer.md", "offer")
+    _write(tmp_path, "Projects/a.md", "a")
+    seen = []
+
+    def reload():
+        # Called with the lock held (no other session gets it) and before anything is written.
+        seen.append(db.one("admin", "SELECT pg_try_advisory_xact_lock(%s)", (sync.LOCK_KEY,)))
+        seen.append(db.one("admin", "SELECT count(*) FROM mg.notes"))
+        return DEALS
+
+    with caplog.at_level(logging.INFO, logger="memory_gate.sync"):
+        result = run_sync(db.dsn("sync"), tmp_path, PUBLIC, reload=reload)  # PUBLIC: the map read at the start
+    assert seen == [False, 0] and result.exit_code == 0 and result.inserted == 2
+    assert _scopes_in_db(db) == [("Deals/offer.md", "finance"), ("Projects/a.md", "public")]
+    assert "scope map read again under the lock: 1 rule(s); notes outside every rule get scope public" in caplog.text
+    # The other way round: the newer file opens the folder, and the run started with the one that reserved it.
+    assert run_sync(db.dsn("sync"), tmp_path, DEALS, reload=lambda: PUBLIC).updated == 1
+    assert _scopes_in_db(db) == [("Deals/offer.md", "public"), ("Projects/a.md", "public")]
+    # Without `reload` a run applies the map it was given, as every caller before.
+    assert run_sync(db.dsn("sync"), tmp_path, DEALS).updated == 1
+    assert _scopes_in_db(db) == [("Deals/offer.md", "finance"), ("Projects/a.md", "public")]
+
+
+def test_a_dry_run_reports_with_the_map_read_after_the_lock(db, tmp_path):
+    _write(tmp_path, "Deals/offer.md", "offer")
+    assert run_sync(db.dsn("sync"), tmp_path, PUBLIC).inserted == 1
+    result = run_sync(db.dsn("sync"), tmp_path, PUBLIC, dry_run=True, reload=lambda: DEALS)
+    assert result.updated == 1 and _scopes_in_db(db) == [("Deals/offer.md", "public")]
+
+
+def test_a_map_that_no_longer_loads_or_names_an_unknown_scope_after_the_lock_refuses_the_run(db, tmp_path):
+    db.add_note("Projects/kept.md", "kept")
+    _write(tmp_path, "Projects/new.md", "new")
+
+    def gone():
+        raise SyncConfigError("MG_SCOPES_FILE cannot be read")
+
+    with pytest.raises(SyncConfigError, match="cannot be read"):
+        run_sync(db.dsn("sync"), tmp_path, PUBLIC, reload=gone)
+    unknown = parse_scope_map({"default": "public", "rule": [{"prefix": "Health/", "scope": "health"}]})
+    with pytest.raises(SyncConfigError, match="health"):
+        run_sync(db.dsn("sync"), tmp_path, PUBLIC, reload=lambda: unknown)
+    assert _scopes_in_db(db) == [("Projects/kept.md", "public")]
+    # A refused run let go of the lock: the next one runs.
+    assert run_sync(db.dsn("sync"), tmp_path, PUBLIC, reload=lambda: PUBLIC).exit_code == 0
+
+
+def test_a_run_that_does_not_get_the_lock_does_not_read_the_map_again(db, tmp_path):
+    _write(tmp_path, "a.md", "a")
+    holder = db.conn("sync")
+    holder.autocommit = False
+    called = []
+    try:
+        with holder.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (sync.LOCK_KEY,))
+        with pytest.raises(SyncConfigError, match="another sync is running"):
+            run_sync(db.dsn("sync"), tmp_path, PUBLIC, reload=lambda: called.append(1) or DEALS)
+    finally:
+        holder.rollback()
+        holder.autocommit = True
+    assert called == [] and _scopes_in_db(db) == []
+
+
+def test_main_reads_the_scopes_file_again_once_it_holds_the_lock(db, tmp_path, monkeypatch):
+    """The file changes after the first read, as when it is edited while a run is starting: what is applied is
+    what the file says when the run holds the lock."""
+    scopes_file = tmp_path / "scopes.toml"
+    scopes_file.write_text('default = "public"\n', encoding="utf-8")
+    vault = tmp_path / "vault"
+    _write(vault, "Deals/offer.md", "offer")
+    _write(vault, "Projects/a.md", "a")
+    real, reads = sync.load_scope_map, []
+
+    def load(path):
+        scopes = real(path)
+        reads.append(len(scopes.rules))
+        scopes_file.write_text('default = "public"\n\n[[rule]]\nprefix = "Deals/"\nscope = "finance"\n',
+                               encoding="utf-8")
+        return scopes
+
+    monkeypatch.setattr(sync, "load_scope_map", load)
+    env = {"MG_SYNC_DSN": db.dsn("sync"), "MG_VAULT_DIR": str(vault), "MG_SCOPES_FILE": str(scopes_file)}
+    assert sync.main([], env) == 0
+    assert reads == [0, 1]
+    assert _scopes_in_db(db) == [("Deals/offer.md", "finance"), ("Projects/a.md", "public")]
+
+
+def test_main_refuses_when_the_scopes_file_is_gone_by_the_time_it_holds_the_lock(db, tmp_path, monkeypatch, caplog):
+    scopes_file = tmp_path / "scopes.toml"
+    scopes_file.write_text('default = "public"\n', encoding="utf-8")
+    vault = tmp_path / "vault"
+    _write(vault, "a.md", "a")
+    real = sync.load_scope_map
+
+    def load(path):
+        scopes = real(path)
+        scopes_file.unlink()
+        return scopes
+
+    monkeypatch.setattr(sync, "load_scope_map", load)
+    env = {"MG_SYNC_DSN": db.dsn("sync"), "MG_VAULT_DIR": str(vault), "MG_SCOPES_FILE": str(scopes_file)}
+    with caplog.at_level(logging.DEBUG, logger="memory_gate.sync"):
+        assert sync.main([], env) == 2
+    assert db.one("admin", "SELECT count(*) FROM mg.notes") == 0
+    assert db.dsn("sync") not in caplog.text and db.cluster.logins["sync"][1] not in caplog.text
+
+
+# ------------------------------------------------------------------------- the path the role check is asked through
+
+
+def test_a_role_cannot_talk_the_sync_out_of_the_question_through_its_own_search_path(db, tmp_path):
+    """The question of vet_role uses aggregates and operators of pg_catalog without naming the schema. A role that
+    owns a schema could put a bool_or() of its own first in its path (ALTER ROLE ... SET search_path, which a role
+    may do to itself): asked through that path, the question no longer saw CREATEDB. The sync names the path of
+    its connection, and an option of the connection outranks a setting of the role."""
+    import psycopg2
+    from psycopg2 import sql
+
+    if not db.one("admin", "SELECT rolsuper FROM pg_roles WHERE rolname = session_user"):
+        pytest.skip("the test administrator is not a superuser")
+    _write(tmp_path, "a.md", "a")
+    role = sql.Identifier(db.role("sync"))
+    db.run("admin", sql.SQL("ALTER ROLE {} CREATEDB").format(role))
+    db.run("admin", sql.SQL("CREATE SCHEMA mg_test_own AUTHORIZATION {}").format(role))
+    try:
+        db.run("sync", "CREATE FUNCTION mg_test_own.never(boolean, boolean) RETURNS boolean LANGUAGE sql "
+                       "AS 'SELECT false'")
+        db.run("sync", "CREATE AGGREGATE mg_test_own.bool_or(boolean) "
+                       "(SFUNC = mg_test_own.never, STYPE = boolean, INITCOND = 'false')")
+        db.run("sync", sql.SQL("ALTER ROLE {} SET search_path = mg_test_own, pg_catalog").format(role))
+        # What the role's own path does to the question, on a connection that leaves the path to the role.
+        plain = psycopg2.connect(db.dsn("sync"))
+        try:
+            with plain.cursor() as cur:
+                cur.execute("SHOW search_path")
+                assert cur.fetchone()[0] == "mg_test_own, pg_catalog"
+                sync.vet_role(cur)  # fooled: this is the hole
+        finally:
+            plain.close()
+        with pytest.raises(SyncConfigError, match="has CREATEDB"):
+            run_sync(db.dsn("sync"), tmp_path, SCOPES)
+        assert db.one("admin", "SELECT count(*) FROM mg.notes") == 0
+    finally:
+        db.run("admin", sql.SQL("ALTER ROLE {} RESET search_path").format(role))
+        db.run("admin", sql.SQL("ALTER ROLE {} NOCREATEDB").format(role))
+        db.run("admin", "DROP SCHEMA mg_test_own CASCADE")
+    assert run_sync(db.dsn("sync"), tmp_path, SCOPES).inserted == 1
+
+
+def test_the_session_of_the_sync_has_only_pg_catalog_in_its_path(db, tmp_path, monkeypatch):
+    """Whatever the DSN asks for: the options of the tool come last and win."""
+    import psycopg2.extensions
+
+    _write(tmp_path, "a.md", "a")
+    paths = []
+    real = sync.check_scopes
+
+    def spy(cur, scopes):
+        cur.execute("SHOW search_path")
+        paths.append(cur.fetchone()[0])
+        real(cur, scopes)
+
+    monkeypatch.setattr(sync, "check_scopes", spy)
+    params = psycopg2.extensions.parse_dsn(db.dsn("sync"))
+    theirs = psycopg2.extensions.make_dsn(**{**params, "options": "-c search_path=public,mg"})
+    for dsn in (db.dsn("sync"), theirs):
+        assert run_sync(dsn, tmp_path, SCOPES).exit_code == 0
+    assert paths == ["pg_catalog", "pg_catalog"]

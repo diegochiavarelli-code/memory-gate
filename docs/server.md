@@ -53,6 +53,9 @@ member of, directly or through other roles, also when the membership was granted
   `pg_*` role; the owner of the database is a member of `pg_database_owner`);
 - is the group of a tool: `mg_sync`, `mg_approver`, `mg_writer`, `mg_notifier`;
 - owns schema `mg`;
+- holds a membership `WITH ADMIN OPTION`, in whatever role: it can make other roles members of that role, which
+  on the marker role of a scope is deciding who reads the scope. A consumer is a member, never the one who hands
+  memberships out;
 - holds in schema `mg` anything more than a consumer's privileges, which are a list written in the code, not read
   from the database: `SELECT` on `mg.readable_notes`, and `EXECUTE` on `mg.can_read`, `mg.search`,
   `mg.search_config`, `mg.propose` and `mg.my_proposals`. Any other privilege on a table, a view, a sequence or a
@@ -63,8 +66,12 @@ member of, directly or through other roles, also when the membership was granted
   consumer until it is revoked.
 
 A role that may set `session_replication_role` (`GRANT SET ON PARAMETER`) is refused too: it could switch off
-every trigger of its session. The client gets one fixed message; the log names the consumer and the reason.
-`mg.public_only` asks the same question in the database before the policy approves a proposal by itself.
+every trigger of its session. So is a connection in which `session_replication_role` is not `origin` when the
+server opens it, whoever set it (`ALTER ROLE ... SET`, `ALTER DATABASE ... SET`, an option in the DSN): in such a
+session the triggers of schema `mg` do not fire, the one that counts the daily cap included. The client gets one
+fixed message; the log names the consumer and the reason. `mg.public_only` asks the same question about the role
+in the database before the policy approves a proposal by itself (not the one about the session, which only the
+server can ask).
 
 Session options in a DSN (`options=...`) are kept; the server's own (`statement_timeout`, and read-only
 transactions for the read tools, and `search_path=pg_catalog`: the server's queries name their schema, and a
@@ -308,8 +315,8 @@ Notes the caller may read whose file changed in the last `days` days, newest fir
 ```
 
 Nothing is written. The proposal waits for a person, unless the owner made its path `auto_approve`, the consumer
-reads nothing but `public` and is no more than a consumer, and the target is not a note that the database holds
-in another scope (then `decision` is `approved` and `execution` is `queued`). There is no argument for the consumer: the database
+reads nothing but `public` and is no more than a consumer, and the folder of the target holds no note that the
+database has in another scope (then `decision` is `approved` and `execution` is `queued`). There is no argument for the consumer: the database
 records the role the server logged in as. A replay of a proposal older than 366 days returns only
 `{"id": ..., "replayed": true}`.
 
@@ -358,14 +365,14 @@ reach a client.
 |---|---|---|
 | `not found` | `not_found` | `fetch`: no such note, or not readable by this consumer |
 | `not authenticated` | `error:no_consumer` | the call did not carry the request its token arrived on (should not happen over HTTP); in stdio mode, a call that carries an HTTP identity (should not happen either) |
-| `server busy: too many requests in parallel, retry shortly` | `error:busy` | no free connection within `MG_DB_WAIT_SECONDS`, or Postgres has no connection left |
+| `server busy: too many requests in parallel, retry shortly` | `error:busy` | no free connection within `MG_DB_WAIT_SECONDS`, or Postgres has no connection left; for `propose` also when the call waited more than a minute behind other proposals of the same consumer and the database refused it as too old (`0A000`): nothing was stored, send it again |
 | `database unavailable, retry later` | `error:unavailable` | the database cannot be reached or is shutting down |
 | `the database took too long to answer` | `error:timeout` | a statement ran longer than `MG_STATEMENT_TIMEOUT_MS` |
 | `this consumer is not allowed to do that` | `error:not_permitted` | the role lacks the privilege, for example `propose` without `mg_proposer` |
 | `target_path is in an area where proposals are not allowed` | `error:forbidden_path` | the path policy says `forbidden` (`MG403`) |
 | `daily proposal limit reached for this consumer, retry tomorrow` | `error:daily_cap` | the consumer already made `daily_proposal_cap` proposals (default 30) in the last 24 hours (`MG429`) |
 | `the database rejected the input as invalid (check target_path, text length and base_hash)` | `error:invalid_input` | a constraint the server's own checks did not catch |
-| `this consumer is misconfigured on the server; contact the operator` | `error:privileged_role` | the consumer's DSN logs in as more than a consumer: a privileged attribute, a predefined role, a tool's group, the owner, or a privilege in schema `mg` that consumers do not have (see [Configuration](#configuration)) |
+| `this consumer is misconfigured on the server; contact the operator` | `error:privileged_role` | the consumer's DSN logs in as more than a consumer: a privileged attribute, a predefined role, a tool's group, the owner, a membership with the admin option, or a privilege in schema `mg` that consumers do not have; or its session has `session_replication_role` set to something other than `origin` (see [Configuration](#configuration)) |
 | `internal error` | `error:internal` | anything else |
 | a validation message (see `propose`) | `rejected:validation` | the proposal was refused before the database |
 

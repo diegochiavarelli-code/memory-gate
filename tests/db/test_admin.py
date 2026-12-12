@@ -485,6 +485,33 @@ def test_schema_apply_says_what_to_do_about_a_public_marker_role_that_can_log_in
     owned.ok("schema", "apply")
 
 
+def test_schema_apply_undoes_login_on_a_group_and_says_who_can_undo_the_rest(owned):
+    """The owner of this fixture is the one the documentation recommends: CREATEROLE, not a superuser. A group
+    that was given LOGIN is put right by applying again; an attribute only a superuser can take away stops the
+    file, and the command says what to do without repeating the database's message."""
+    plain = "NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+    drifted = ("SELECT rolname::text FROM pg_roles WHERE rolname = ANY(%s) AND (rolcanlogin OR rolsuper OR "
+               "rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls) ORDER BY 1")
+    try:
+        owned.sql("ALTER ROLE mg_reader LOGIN")
+        owned.sql("ALTER ROLE mg_notifier LOGIN CREATEROLE")
+        owned.ok("schema", "apply")
+        assert owned.sql(drifted, (list(CORE_GROUPS),)) == []
+        for group, file in (("mg_writer", "001_core.sql"), ("mg_notifier", "004_pending.sql")):
+            owned.sql(sql.SQL("ALTER ROLE {} LOGIN BYPASSRLS").format(sql.Identifier(group)))
+            result = owned.run("schema", "apply")
+            assert result.code == 1 and f"{file} was not applied (rolled back)" in result.err
+            assert "may not take away: SUPERUSER, CREATEDB, REPLICATION or BYPASSRLS, or, on PostgreSQL 16" in result.err
+            assert "As a superuser, for the group that has it: ALTER ROLE <group> NOLOGIN NOSUPERUSER" in result.err
+            assert "sqlstate=42501" in owned.caplog.text
+            assert owned.sql(drifted, (list(CORE_GROUPS),)) == [(group,)]
+            owned.sql(sql.SQL("ALTER ROLE {} " + plain).format(sql.Identifier(group)))
+            owned.ok("schema", "apply")
+    finally:
+        for group in CORE_GROUPS:
+            owned.sql(sql.SQL("ALTER ROLE {} " + plain).format(sql.Identifier(group)))
+
+
 @pytest.mark.parametrize("name", ["Finance", "x; DROP SCHEMA mg CASCADE", 'a"b', "a'--", "9lives", "a" * 32, "",
                                   "fin ance", "mg_scope_\u200bx", "public\x00"])
 def test_hostile_scope_names_are_refused(owned, name):

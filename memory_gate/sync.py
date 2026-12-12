@@ -14,7 +14,8 @@ Configuration (environment):
                      or with '.md' (one note). The longest matching prefix wins, ignoring case and Unicode
                      normalisation form (like mg.policy_rules). `default`, the scope of the notes outside every
                      rule, must be written in the file. Every scope named here must already exist in mg.scopes,
-                     or the run stops.
+                     or the run stops. The file is read at the start and once more when the run holds the lock
+                     that keeps two runs apart: the second reading is the one applied.
     MG_LOG_LEVEL     DEBUG, INFO (default), WARNING, ERROR.
 
 What is copied: every regular `*.md` file under the root, except hidden files and folders (any name starting with
@@ -59,7 +60,7 @@ import sys
 import tomllib
 import unicodedata
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -620,10 +621,12 @@ def _db_error(exc: psycopg2.Error, what: str) -> None:
 def vet_role(cur: Any) -> None:
     """The rule of every tool (roles.vet_role), for mg_sync: refuse a role that cannot use the group, and a role
     that is, or is a member of, anything more than it (an attribute such as SUPERUSER or CREATEDB, another mg_*
-    role, a predefined pg_* role, the owner of schema mg, a role that holds in schema mg a privilege the group
-    does not, or that owns something there). A superuser is a member of every role: the sync would
-    run with every privilege, the owner's and the readers' included. A sync role that is also a reader with scopes
-    would read the text it is only meant to copy."""
+    role, a predefined pg_* role, the owner of schema mg, a membership WITH ADMIN OPTION, a role that holds in
+    schema mg a privilege the group does not, or that owns something there, a role that may SET
+    session_replication_role), the group itself given LOGIN, and a session in which session_replication_role is
+    not 'origin' (the trigger that computes the hash and the search index of a note would not fire). A superuser
+    is a member of every role: the sync would run with every privilege, the owner's and the readers' included. A
+    sync role that is also a reader with scopes would read the text it is only meant to copy."""
     try:
         roles_vet_role(cur, "mg_sync", "MG_SYNC_DSN")
     except RoleRefused as exc:
@@ -650,17 +653,27 @@ def run_sync(
     allow_empty: bool = False,
     max_bytes: int = MAX_NOTE_BYTES,
     statement_timeout_ms: int = 60_000,
+    reload: Callable[[], ScopeMap] | None = None,
 ) -> Result:
-    """One sync run. Raises SyncConfigError when the run is refused before anything is written."""
+    """One sync run. Raises SyncConfigError when the run is refused before anything is written.
+
+    `reload`, when given, reads the scope map again; it is called once, right after this run has taken the lock
+    that keeps two runs apart and before anything is read from the folder or written. The map it returns is the
+    one the run applies, in place of `scopes`. Without it a run applied the map it had read before it held the
+    lock: a run that started with the old file could write its scopes after a run that had already applied the
+    new one. It may raise SyncConfigError (a file that no longer loads): the run is refused, nothing is written."""
     if not vault.is_dir():
         raise SyncConfigError("MG_VAULT_DIR is not a readable folder")
     # On every run, also a refused one: the scope that a note outside every rule gets is the one line of the scopes
     # file that widens what readers see without naming a folder.
     log.info("scope map: %d rule(s); notes outside every rule get scope %s", len(scopes.rules), _shown(scopes.default))
     try:
-        # The operator's own session options first, ours last so that they win (as in db.py).
+        # The operator's own session options first, ours last so that they win (as in db.py). search_path is ours
+        # too, as for the server and the other tools: every statement of the sync names its schema, but the
+        # question vet_role asks uses functions and operators of pg_catalog without naming it, and a role may set
+        # a path of its own (ALTER ROLE ... SET search_path) that puts another schema in front of pg_catalog.
         theirs = psycopg2.extensions.parse_dsn(dsn).get("options") or ""
-        ours = f"-c statement_timeout={statement_timeout_ms} -c lock_timeout=10000"
+        ours = f"-c statement_timeout={statement_timeout_ms} -c lock_timeout=10000 -c search_path=pg_catalog"
         conn = psycopg2.connect(
             dsn, connect_timeout=10, application_name="memory-gate-sync", options=f"{theirs} {ours}".strip()
         )
@@ -677,6 +690,13 @@ def run_sync(
             cur.execute("SELECT pg_catalog.pg_try_advisory_xact_lock(%s)", (LOCK_KEY,))
             if not cur.fetchone()[0]:
                 raise SyncConfigError("another sync is running on this database")
+            if reload is not None:
+                # From here to the end of the transaction no other run writes: the map read now is the newest
+                # one any run has applied or will apply before this one ends.
+                scopes = reload()
+                log.info("scope map read again under the lock: %d rule(s); notes outside every rule get scope %s",
+                         len(scopes.rules), _shown(scopes.default))
+                check_scopes(cur, scopes)
 
             # Walk only after the checks: a refused run does not touch the folder.
             walk = walk_vault(vault, scopes, max_bytes)
@@ -801,8 +821,10 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         except psycopg2.ProgrammingError:
             raise SyncConfigError("MG_SYNC_DSN is not a valid Postgres connection string") from None
         vault = Path(_require(env, "MG_VAULT_DIR"))
-        scopes = load_scope_map(_require(env, "MG_SCOPES_FILE"))
-        result = run_sync(dsn, vault, scopes, dry_run=args.dry_run, allow_empty=args.allow_empty)
+        scopes_file = _require(env, "MG_SCOPES_FILE")
+        scopes = load_scope_map(scopes_file)
+        result = run_sync(dsn, vault, scopes, dry_run=args.dry_run, allow_empty=args.allow_empty,
+                          reload=lambda: load_scope_map(scopes_file))
     except SyncConfigError as exc:
         log.error("refused: %s", exc)
         return 2

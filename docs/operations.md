@@ -179,8 +179,11 @@ The longest matching prefix wins; a path that matches none needs approval. A rul
 it is set. A prefix ends with `/` (a folder and everything below it) or with `.md` (that one note); anything
 else is refused, and so is a second rule for the same folder or note in another spelling (letter case, Unicode
 form). `auto_approve` writes without a person, only for a consumer that reads nothing but `public` and is no
-more than a consumer, and not when the target is a note the database holds in another scope (those proposals
-still wait). It prints a warning: use it only for folders whose notes are all `public`
+more than a consumer, and not when the folder of the target holds a note the database keeps in another scope
+(those proposals still wait; the question is asked again when the writer claims the item, and an item whose
+folder got such a note in the meantime fails with `policy_recheck` and waits for `requeue`). List every
+`auto_approve` prefix under the top-level `auto_approve` key of the verifier's expected file: a rule it does not
+list fails the verifier. It prints a warning: use it only for folders whose notes are all `public`
 ([D1, D14](threat-model.md#known-limitations)). `policy unset` takes the prefix exactly as it is stored, also
 a rule stored by an older version in a shape that is refused today (`policy list` shows control characters as
 escapes: type the characters themselves). If you keep the policy as a file
@@ -293,7 +296,7 @@ Sync, writer, verifier and the pending check run once and exit. Example crontab;
 
 ```sh
 # m h dom mon dow   command
-*/10 * * * *     set -a; . /etc/memory-gate/writer.env; set +a; memory-gate-writer
+*/10 * * * *     set -a; . /etc/memory-gate/writer.env; set +a; memory-gate-writer --git
 2-59/10 * * * *  set -a; . /etc/memory-gate/sync.env; set +a; memory-gate-sync
 30 6 * * *       set -a; . /etc/memory-gate/verify.env; set +a; memory-gate-verify --strict || echo "Memory Gate verify FAILED"
 0 7 * * 1        python3 /opt/memory-gate/kit/lint/vault_lint.py --vault /srv/vault --config /etc/memory-gate/lint.toml || echo "Memory Gate lint has findings"
@@ -302,7 +305,7 @@ Sync, writer, verifier and the pending check run once and exit. Example crontab;
 
 | Job | How often | Why |
 |---|---|---|
-| `memory-gate-writer` | every few minutes | approved proposals reach the vault. Add `--require-base-hash` to fail additions to an existing note that do not name the version they were written against |
+| `memory-gate-writer` | every few minutes | approved proposals reach the vault. Pass `--git` for a vault under git (the checklist above asks for one): a run that cannot use git is then refused with exit code 2, instead of depending on a detection. Without the option the writer asks git, and refuses to run when the vault has a `.git` entry and git cannot answer; `--no-git` says that no commits are wanted. Add `--require-base-hash` to fail additions to an existing note that do not name the version they were written against |
 | `memory-gate-sync` | after the writer, and as often as people edit notes | the database copy follows the folder; a written block is readable after the next sync |
 | `memory-gate-verify --strict` | daily, and after every change to roles or grants | drift is noticed |
 | `memory-gate-pending`, in a script that delivers its line ([below](#being-told-that-a-proposal-waits)) | every few minutes, in the hours when someone can answer | a waiting proposal reaches the approver. It keeps no state: the job says so again on every run until the queue is empty |

@@ -164,7 +164,7 @@ docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm verify
     PASS catalog: nothing in schema mg is reachable by PUBLIC (tables, views, sequences, columns, functions, the schema)
     ...
     PASS probes bob: sees 0 notes in each of the 1 scope(s) it may not read (which hold 3 note(s)); in its own scope(s): public 7
-    verify: 47 passed, 0 failed, 0 warning(s)
+    verify: 55 passed, 0 failed, 0 warning(s)
 
 To see it catch a problem, give bob the reserved scope as the Postgres admin and run it again. The verifier lists
 the failed checks and exits 1:
@@ -177,7 +177,7 @@ docker compose -f demo/docker-compose.yml --env-file demo/.env run --rm verify
     FAIL memberships bob: extra scope(s): finance
     FAIL probes bob: sees notes of scope(s) it may not read: finance (3)
     FAIL probes bob: mg.can_read disagrees with the expected scopes for: finance
-    verify: 44 passed, 3 failed, 0 warning(s)
+    verify: 52 passed, 3 failed, 0 warning(s)
 
 Take the grant back, and the verifier passes again:
 

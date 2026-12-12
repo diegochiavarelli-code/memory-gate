@@ -94,6 +94,10 @@ def test_luhn():
         ("Projects/plan.txt", "ends in '.md'"),
         ("Projects/plan", "ends in '.md'"),
         ("Projects/plan.md.sh", "ends in '.md'"),
+        ("Projects/\u202edm.nalp.md", "bidirectional control"),
+        ("Projects/\u2066plan\u2069.md", "bidirectional control"),
+        ("Pro\u200fjects/plan.md", "bidirectional control"),
+        ("Projects/plan\u061c.md", "bidirectional control"),
     ],
 )
 def test_bad_target_paths(path, fragment):

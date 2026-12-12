@@ -130,3 +130,29 @@ def test_every_statement_is_one_the_owner_role_alone_can_run(db, raises_pg):
 @pytest.mark.parametrize("category", CATEGORIES)
 def test_the_document_explains_every_category_it_uses(category):
     assert f"`{category}`" in POLICY
+
+
+def test_the_expected_file_lists_the_auto_approve_rules_of_the_sql_and_no_other():
+    """What the policy may approve without a person is written twice, once for the database and once for the
+    verifier: a rule in the first and not in the second fails every run of the verifier."""
+    expected = verify.load_expected(str(EXPECTED))
+    in_sql = {prefix for prefix, category in sql_rules().items() if category == "auto_approve"}
+    assert set(expected.auto_approve) == in_sql == {"Journal/assistant-log/"}
+
+
+def test_the_verifier_accepts_the_example_policy_and_fails_on_one_more_auto_approve_rule(db):
+    apply(db)
+    expected = verify.load_expected(str(EXPECTED))
+
+    def policy() -> list[str]:
+        report = verify.Report()
+        with db.admin.cursor() as cur:
+            verify.check_policy(cur, expected, report)
+        return [check.line() for check in report.checks]
+
+    assert policy() == [
+        "PASS policy: all 1 auto_approve rule(s) of mg.policy_rules are listed under auto_approve in the expected "
+        "file", "PASS policy: claim_timeout_minutes is not 0"]
+    db.run("admin", "INSERT INTO mg.policy_rules VALUES ('Projects/', 'auto_approve')")
+    assert policy()[0] == ("FAIL policy: 1 auto_approve rule(s) of mg.policy_rules are not listed under auto_approve "
+                           "in the expected file: proposals under them are approved without a person")

@@ -886,3 +886,78 @@ def test_the_target_in_the_debug_log_is_neutralised(vault, caplog):
     messages = [r.getMessage() for r in caplog.records]
     assert "proposal 7: target Projects/pl\\u200ban\\xa0b.md" in messages
     assert all(m.isprintable() for m in messages)
+
+
+# ------------------------------------------------------------------------- an item mg.claim does not hand over
+
+
+class ClaimCursor:
+    """What _process needs of the writer's connection. mg.claim answers with `claimed` (a revision, or None);
+    mg.my_claims holds the item only when `mine` is true. Every statement is kept."""
+
+    def __init__(self, claimed, mine: bool) -> None:
+        self.claimed, self.mine = claimed, mine
+        self.statements: list[str] = []
+        self.row: dict | None = None
+
+    def execute(self, query, params=None):
+        self.statements.append(query)
+        if "mg.claim(" in query:
+            self.row = {"revision": self.claimed}
+        elif "mg.my_claims" in query:
+            self.row = {"?column?": 1} if self.mine else None
+        else:
+            self.row = {"revision": 99}
+
+    def fetchone(self):
+        return self.row
+
+
+@pytest.mark.parametrize("target", ["Projects/plan.md", "Ideas/new.md", "Projects/plan.txt"])
+def test_an_item_mg_claim_answers_with_nothing_is_counted_as_a_policy_recheck(vault, tmp_path, target, caplog):
+    """mg.claim answers with nothing only when it failed a policy-approved item itself (policy_recheck). The vault
+    is not looked at and nothing is marked by the writer, but the run counts it and says so above INFO: no other
+    tool reports a failed write."""
+    before = snapshot(tmp_path)
+    cur, result = ClaimCursor(None, mine=False), writer.Result()
+    v = Vault(vault)
+    try:
+        with caplog.at_level("WARNING", logger=writer.log.name):
+            writer._process(cur, v, item(target=target), result, lambda: WHEN)
+    finally:
+        v.close()
+    assert (result.skipped, result.written, result.errors) == (0, 0, 0)
+    assert result.failed == {"policy_recheck": 1} and result.exit_code == 0
+    assert any("policy_recheck" in r.getMessage() for r in caplog.records if r.levelname == "WARNING")
+    assert snapshot(tmp_path) == before
+    assert not any("mark_written" in s or "mark_failed" in s or "my_claims" in s for s in cur.statements)
+
+
+@pytest.mark.parametrize("claimed", [4], ids=["a revision"])
+@pytest.mark.parametrize("target", ["Projects/plan.md", "Ideas/new.md", "Projects/plan.txt"])
+def test_an_item_that_is_not_among_the_writers_claims_after_the_claim_is_skipped(vault, tmp_path, claimed, target):
+    """mg.claim answers without an error for an item that is not this writer's afterwards (the database set it
+    aside by a check of its own). The vault is not looked at, nothing is marked: not written, and not failed
+    either, which a target the writer refuses (the third one) would otherwise be."""
+    before = snapshot(tmp_path)
+    cur, result = ClaimCursor(claimed, mine=False), writer.Result()
+    v = Vault(vault)
+    try:
+        writer._process(cur, v, item(target=target), result, lambda: WHEN)
+    finally:
+        v.close()
+    assert (result.skipped, result.written, result.errors) == (1, 0, 0) and not result.failed
+    assert snapshot(tmp_path) == before
+    assert not any("mark_written" in s or "mark_failed" in s for s in cur.statements)
+
+
+def test_an_item_that_is_among_the_writers_claims_is_written_and_marked(vault):
+    cur, result = ClaimCursor(4, mine=True), writer.Result()
+    v = Vault(vault)
+    try:
+        writer._process(cur, v, item(), result, lambda: WHEN)
+    finally:
+        v.close()
+    assert (result.skipped, result.written) == (0, 1)
+    assert cur.statements[-1].startswith("SELECT mg.mark_written(")
+    assert (vault / "Projects/plan.md").read_text(encoding="utf-8").endswith("<!-- /memory-gate:proposal=7 -->\n")

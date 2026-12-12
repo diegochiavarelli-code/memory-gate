@@ -80,6 +80,23 @@ def test_a_hostile_consumer_name_is_neutralised_in_the_line_and_escaped_in_the_j
     assert json.loads(long.as_json())["consumers"][0]["consumer"] == "n" * 30 + "\x1b" * 40
 
 
+def test_a_consumer_name_is_cut_by_terminal_columns_not_by_characters():
+    """Sixty fullwidth letters are sixty characters and a hundred and twenty columns: under the limit when counted
+    by `len`, twice over it on screen."""
+    from memory_gate.terminal import columns
+
+    wide = "\uff21" * 60
+    assert len(wide) <= pending.NAME_WIDTH < columns(wide)
+    shown = pending._name(wide)
+    assert shown == "\uff21" * 30 + "..." and columns(shown) <= pending.NAME_WIDTH
+    assert summary((wide, 2, T0)).line().endswith("; " + shown + " 2)")
+    for name in ("\U0001f600" * 40, "e\u0301" * 40, "\u65e5\u672c" * 20 + "x" * 30):
+        assert columns(pending._name(name)) <= pending.NAME_WIDTH and pending._name(name).endswith("..."), name
+    # A name that fits is left whole, at the limit too.
+    assert pending._name("a" * 64) == "a" * 64 and pending._name("\uff21" * 32) == "\uff21" * 32
+    assert pending._name("a" * 65) == "a" * 61 + "..."
+
+
 @pytest.mark.parametrize("argv", [["--older-than", "-1"], ["--older-than", "soon"], ["--older-than", str(2**31)],
                                   ["--older-than"], ["--json", "--quiet"], ["--no-such-option"], ["list"]])
 def test_a_bad_option_is_a_usage_error_with_exit_2(argv, capsys):

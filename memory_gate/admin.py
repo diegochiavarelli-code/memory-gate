@@ -556,6 +556,17 @@ def apply_schema(conn: Any, out: Callable[[str], None], *, keep_public: bool = F
                     why = (". Two stored policy rules name the same folder or note in two spellings (letter case "
                            "or Unicode form), and no rule is chosen for you: see the rules with 'policy list', "
                            "remove one of each pair with 'policy unset PREFIX', then apply the schema again")
+                elif getattr(exc.diag, "constraint_name", None) == "group_role_attributes":
+                    # Raised by the reset of the group roles in 001_core.sql and 004_pending.sql. The names are
+                    # the schema's own six; which of them it is stays in the database's message, which is not
+                    # repeated here.
+                    why = (". One of the group roles (mg_reader, mg_sync, mg_proposer, mg_approver, mg_writer, "
+                           "mg_notifier) has an attribute that the role that applies the schema may not take "
+                           "away: SUPERUSER, CREATEDB, REPLICATION or BYPASSRLS, or, on PostgreSQL 16 and later, "
+                           "any attribute of a group this role holds no admin option on. As a superuser, for the "
+                           "group that has it: "
+                           "ALTER ROLE <group> NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
+                           "NOBYPASSRLS, then apply the schema again")
                 raise Failed(f"{name} was not applied (rolled back) and the files after it were not attempted; "
                              f"the files before it are in place and can be applied again{why}") from None
             out(f"applied {name}")
@@ -838,9 +849,9 @@ def policy_set(conn: Any, prefix: str, category: str, out: Callable[[str], None]
     if category == "auto_approve":
         out("WARNING: under this prefix the proposals of a consumer that reads nothing but the scope public are "
             "written to the vault without a person approving them (those of any other consumer still wait, and so "
-            "does a proposal for a note that exists in another scope), and their outcome lets a proposer probe "
-            "notes it cannot read (threat model, D1). Use auto_approve only for paths that every proposer may read "
-            "anyway")
+            "does a proposal whose target is in a folder that holds a note of another scope), and their outcome "
+            "lets a proposer probe notes it cannot read (threat model, D1). Use auto_approve only for folders "
+            "that every proposer may read anyway")
 
 
 def policy_unset(conn: Any, prefix: str, out: Callable[[str], None]) -> None:

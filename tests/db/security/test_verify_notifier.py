@@ -65,9 +65,11 @@ def test_a_healthy_database_with_a_notifier_passes(notifier, notes, tmp_path):
     assert any(line.startswith("PASS privileges: the 11 configured login role(s) hold nothing in mg beyond")
                for line in lines)
     assert sum(1 for line in lines if line.startswith("PASS probes")) == 5 * len(PROBED)
-    # Still only the standing warning about proposer and proposer2: the notifier is named, so it is no stranger.
+    # Still only the two standing warnings, about proposer and proposer2 and about the consumer without a DSN: the
+    # notifier is named, so it is no stranger.
     warnings = [line for line in lines if line.startswith("WARN")]
-    assert len(warnings) == 1 and "2 login role(s) hold mg_* roles" in warnings[0] and notifier not in warnings[0]
+    assert len(warnings) == 2 and "2 login role(s) hold mg_* roles" in warnings[0] and notifier not in warnings[0]
+    assert warnings[1].startswith("WARN probes gate_carol: MG_CONSUMER_GATE_CAROL_DSN is not set")
 
 
 def test_a_notifier_with_one_extra_privilege_fails(notifier, notes, tmp_path):
@@ -109,7 +111,7 @@ def test_a_role_named_as_notifier_that_is_not_in_the_group_fails(notes, tmp_path
 def test_a_notifier_the_file_does_not_name_is_a_stranger(notifier, notes, tmp_path):
     verifier = Verifier(notes, tmp_path)
     code, lines = verifier.run()
-    warnings = [line for line in lines if line.startswith("WARN")]
+    warnings = [line for line in lines if line.startswith("WARN memberships")]
     assert code == 0 and len(warnings) == 1
     assert "3 login role(s) hold mg_* roles but are not in the expected file" in warnings[0] and notifier in warnings[0]
     assert verifier.failures("--strict")[0] == 1

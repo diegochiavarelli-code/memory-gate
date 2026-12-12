@@ -3,39 +3,59 @@
 Start: memory-gate-verify [--strict]
 Configuration (environment):
     MG_VERIFY_ADMIN_DSN        Postgres DSN of the schema owner, or of any role that can read the catalog. The
-                               verifier only reads: every session it opens is read-only.
+                               verifier only reads: every session it opens is read-only. With a role that cannot
+                               read mg.scopes, mg.notes, mg.policy_rules or mg.settings, what depends on them is a
+                               warning, not a silent gap.
     MG_VERIFY_EXPECTED         TOML file with what the deployment should look like: each consumer's login role, the
-                               scopes it may read and whether it may propose, and the login roles of the sync, the
-                               approver, the writer and, when there is one, the notifier (format in docs/verify.md,
-                               example in demo/expected.toml).
+                               scopes it may read and whether it may propose, the login roles of the sync, the
+                               approver, the writer and, when there is one, the notifier, and the prefixes the
+                               policy may approve by itself (format in docs/verify.md, example in
+                               demo/expected.toml).
     MG_CONSUMER_<NAME>_DSN     optional, per consumer of the expected file: run live probes as that consumer (the
-                               same variables the server uses; *_TOKEN variables are ignored).
+                               same variables the server uses; *_TOKEN variables are ignored). A consumer without
+                               one is a warning of its own.
 
 Checks, each one PASS, FAIL or WARN with a short neutral line:
     catalog       nothing in schema mg is reachable by PUBLIC; every view in mg has security_barrier; every
-                  SECURITY DEFINER function in mg has a fixed search_path; no mg_* group can log in or holds a
-                  privileged attribute; no configured login role is a superuser or has BYPASSRLS, CREATEROLE,
-                  CREATEDB or REPLICATION, or may set session_replication_role; no configured role owns, or is a
-                  member of the owner of, the objects in mg; the triggers that keep proposals immutable and history
-                  append-only exist, unchanged and enabled; no rewrite rule sits on a relation of mg (a rule can
-                  turn a write into nothing, or into another one), apart from the _RETURN rule that makes a view
+                  SECURITY DEFINER function in mg has search_path set to exactly pg_catalog, mg, pg_temp; no mg_*
+                  group can log in or holds a privileged attribute; every configured login role exists and can log
+                  in; none of them, and no role one of them is a member of (also WITH INHERIT FALSE or SET FALSE),
+                  is a superuser, has BYPASSRLS, CREATEROLE, CREATEDB or REPLICATION, is a predefined role (pg_*),
+                  may set session_replication_role, or holds a membership WITH ADMIN OPTION; no value of
+                  session_replication_role is stored for a configured role, for the database or for all roles;
+                  every relation and function of mg belongs to the owner of the schema, and no configured role is
+                  a member of that owner; the eleven triggers of the schema exist, unchanged and enabled, and
+                  there is no other trigger on a relation of mg; no rewrite rule sits on a relation of mg (a rule
+                  can turn a write into nothing, or into another one), apart from the _RETURN rule that makes a
+                  view; no table of mg has row level security enabled or forced
     privileges    each mg_* group holds exactly the privileges of the table in schema/README.md (extra or missing
-                  ones fail), mg_scope_* roles hold none, and no group is a member of another role; then the
-                  effective privileges of every other role in the cluster, as the catalog computes them
-                  (inheritance, PUBLIC, predefined roles such as pg_write_all_data, ownership, column grants): a
-                  configured role holds nothing in mg beyond its expected groups, and a role the file does not name
-                  holds nothing beyond the mg_* roles it is a member of (the owner and superusers apart)
+                  ones fail), mg_scope_* roles hold none, and no group is a member of another role; nobody but the
+                  owner holds a privilege in mg WITH GRANT OPTION; then the effective privileges of every other
+                  role in the cluster, as the catalog computes them (inheritance, PUBLIC, predefined roles such as
+                  pg_write_all_data, ownership, column grants): a configured role holds nothing in mg beyond its
+                  expected groups, and a role the file does not name holds nothing beyond the mg_* roles it is a
+                  member of (the owner and superusers apart)
     memberships   each consumer's mg_scope_* memberships (direct and inherited) equal the expected scopes; it is in
                   mg_reader, in mg_proposer only if expected, and never in mg_sync, mg_approver, mg_writer or
                   mg_notifier; the sync, approver, writer and notifier roles hold their own group (other mg_*
                   roles: WARN, FAIL with --strict); login roles holding mg_* roles that the file does not name:
                   WARN (FAIL with --strict)
-    probes        for each consumer with a DSN: it logs in as the expected role; per scope, the number of notes it
-                  sees in mg.readable_notes is 0 for every scope it may not read; mg.can_read agrees; direct reads
-                  of mg.notes, the proposals, the outcomes and the queues are refused with insufficient privilege;
-                  it cannot execute the functions of the other roles
+    policy        every auto_approve rule of mg.policy_rules is listed under auto_approve in the expected file
+                  (a listed prefix without a rule: WARN); claim_timeout_minutes is not 0 (WARN)
+    probes        for each consumer with a DSN: the session is in the database and the cluster the catalog checks
+                  read, and logs in as the expected role (otherwise nothing else is probed); per scope, the number
+                  of notes it sees in mg.readable_notes is 0 for every scope it may not read; mg.can_read agrees;
+                  direct reads of mg.notes, the proposals, the outcomes and the queues are refused with
+                  insufficient privilege; it cannot execute the functions of the other roles
 
-Output: counts and catalog names only (roles, tables, functions); never note text, never note paths, never a DSN.
+What is NOT compared with the shipped schema, said plainly: the text of functions, views and triggers (a function
+that was replaced by one with the same name and arguments passes), the constraints of the tables, their indexes and
+their columns, the comments, and the values of mg.settings other than claim_timeout_minutes. Triggers are compared
+by table, name, timing, events, function, WHEN condition and column list, not by what their function does. Types
+and default privileges are not looked at, nor anything outside schema mg. docs/verify.md has the table.
+
+Output: counts and catalog names only (roles, tables, functions); never note text, never note paths, never a
+policy prefix, never a DSN.
 Exit codes: 0 every check passed; 1 at least one check failed (or, with --strict, warned); 2 configuration refused
 (a variable missing, the expected file invalid, the admin DSN cannot connect).
 """
@@ -47,6 +67,7 @@ import os
 import re
 import sys
 import tomllib
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -91,6 +112,8 @@ EXPECTED_PRIVILEGES: dict[str, frozenset[str]] = {
         "SELECT (synced_at) on mg.notes",
         "SELECT on mg.scopes",
         "EXECUTE on mg.search_config()",
+        # Evaluated by the index notes_folder_key_idx for every row the sync writes, as the sync.
+        "EXECUTE on mg.folder_key(text)",
         f"EXECUTE on mg.upsert_note(text,text,text,text,{_TS})",
     }),
     "mg_proposer": frozenset({
@@ -151,7 +174,7 @@ FORBIDDEN_FUNCTIONS = (
     "mg.decide(bigint,text,integer)", "mg.requeue(bigint,integer)", "mg.release_stale(bigint,integer)",
     "mg.claim(bigint,integer)", "mg.mark_written(bigint,integer,text)", "mg.mark_failed(bigint,integer,text)",
     f"mg.upsert_note(text,text,text,text,{_TS})", "mg.scope_add(text,text)", "mg.category(text)",
-    "mg.public_only(text)", "mg.pending_summary(integer)",
+    "mg.public_only(text)", "mg.pending_summary(integer)", "mg.folder_key(text)", "mg.folder_reserved(text)",
 )
 PROPOSE_FUNCTIONS = ("mg.propose(text,text,text,text,text)", "mg.my_proposals(integer)")
 INSUFFICIENT_PRIVILEGE = "42501"
@@ -191,6 +214,8 @@ class ConsumerSpec:
 class Expected:
     consumers: tuple[ConsumerSpec, ...]
     services: dict[str, tuple[str, ...]] = field(default_factory=dict)  # a kind of SERVICE_GROUPS -> login roles
+    # Prefixes the owner means the policy to approve by itself, as written in the file. Empty: none.
+    auto_approve: tuple[str, ...] = ()
 
     @property
     def roles(self) -> set[str]:
@@ -205,11 +230,26 @@ def _role_name(value: Any, where: str) -> str:
     return value
 
 
+def policy_key(prefix: str) -> str:
+    """A policy prefix in the form two spellings of it share: NFC, then lower case, the order of mg.category.
+    For the file's own check that no prefix is written twice, and nothing else: lower() of the database follows
+    its locale and this is Python's, so the comparison of the file with the rules is left to the database
+    (check_policy)."""
+    return unicodedata.normalize("NFC", prefix).lower()
+
+
 def parse_expected(data: Mapping[str, Any]) -> Expected:
-    unknown = set(data) - {"roles", "consumers"}
+    unknown = set(data) - {"roles", "consumers", "auto_approve"}
     if unknown:
         raise VerifyConfigError(f"expected file: unknown key(s) {', '.join(sorted(unknown))} (expected roles, "
-                                "consumers)")
+                                "consumers, auto_approve)")
+    auto_approve = data.get("auto_approve", [])
+    if (not isinstance(auto_approve, list)
+            or not all(isinstance(a, str) and a and len(a) <= 500 and "\x00" not in a for a in auto_approve)):
+        raise VerifyConfigError("expected file: auto_approve must be a list of path prefixes (1-500 characters "
+                                "each), written before the first [table]")
+    if len({policy_key(a) for a in auto_approve}) != len(auto_approve):
+        raise VerifyConfigError("expected file: auto_approve names a prefix twice")
     raw_consumers = data.get("consumers")
     if not isinstance(raw_consumers, dict) or not raw_consumers:
         raise VerifyConfigError("expected file: [consumers.<name>] tables are missing")
@@ -257,7 +297,7 @@ def parse_expected(data: Mapping[str, Any]) -> Expected:
         for role in names:
             claim(role, f"roles.{kind}")
         services[kind] = names
-    return Expected(tuple(consumers), services)
+    return Expected(tuple(consumers), services, tuple(auto_approve))
 
 
 def load_expected(path: str) -> Expected:
@@ -320,12 +360,15 @@ def _names(items: Iterable[str], limit: int = 8) -> str:
 
 
 def _connect(dsn: str, statement_timeout_ms: int = 30_000) -> Any:
-    """A read-only, autocommit session with search_path = pg_catalog (so catalog names come out qualified)."""
+    """A read-only, autocommit session with search_path = pg_catalog (so catalog names come out qualified).
+
+    The client encoding is UTF-8 whatever the DSN or PGCLIENTENCODING say: role names and prefixes of the expected
+    file travel as parameters, and in another encoding one that it cannot express ended the run in a traceback."""
     theirs = psycopg2.extensions.parse_dsn(dsn).get("options") or ""
     ours = (f"-c statement_timeout={statement_timeout_ms} -c default_transaction_read_only=on "
             "-c search_path=pg_catalog")
     conn = psycopg2.connect(dsn, connect_timeout=10, application_name="memory-gate-verify",
-                            options=f"{theirs} {ours}".strip())
+                            client_encoding="UTF8", options=f"{theirs} {ours}".strip())
     conn.autocommit = True
     return conn
 
@@ -424,13 +467,43 @@ RULES = """
 """
 
 
+# The one search_path every function of the schema files is given.
+PINNED_SEARCH_PATH = ["pg_catalog", "mg", "pg_temp"]
+
+# For every configured role that is not a superuser: every role it is a member of, itself included, as
+# pg_has_role(..., 'MEMBER') says it (a membership WITH INHERIT FALSE or SET FALSE counts: it is one SET ROLE, or
+# one ALTER by whoever granted it, away from counting in full). With what each of those roles is and may do, and
+# the roles in which it holds a membership WITH ADMIN OPTION.
+REACHED = """
+    SELECT r.rolname, m.rolname, m.oid = r.oid, m.rolsuper, m.rolbypassrls, m.rolcreaterole, m.rolcreatedb,
+           m.rolreplication, has_parameter_privilege(m.oid, 'session_replication_role', 'SET'),
+           ARRAY(SELECT g.rolname::text FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid
+                  WHERE a.member = m.oid AND a.admin_option ORDER BY 1)
+      FROM pg_roles r, pg_roles m
+     WHERE r.oid = ANY(%(roles)s::oid[]) AND pg_has_role(r.oid, m.oid, 'MEMBER')
+     ORDER BY 1, 2
+"""
+
+# Where a value of session_replication_role is stored: for a role (in every database or in this one), for this
+# database, or for every role of the cluster (ALTER ROLE ALL). A session gets a stored value at login, whether or
+# not its role may set the parameter itself.
+STORED_SETTINGS = """
+    SELECT s.setrole, s.setdatabase <> 0
+      FROM pg_db_role_setting s
+     WHERE s.setdatabase IN (0, (SELECT d.oid FROM pg_database d WHERE d.datname = current_database()))
+       AND EXISTS (SELECT 1 FROM unnest(s.setconfig) c WHERE starts_with(lower(c), 'session_replication_role='))
+"""
+
+
 def _search_path_fixed(config: list[str] | None) -> bool:
-    """A SECURITY DEFINER function must pin search_path, never search "$user" or public, and put pg_temp last
-    (without it, pg_temp is searched first for tables and views)."""
+    """A SECURITY DEFINER function must have search_path set to exactly pg_catalog, mg, pg_temp, in this order:
+    what every function of the schema files has. Anything else is a path somebody changed: a schema in front of
+    pg_catalog shadows the built-in functions and operators, one in front of mg shadows the tables, and without
+    pg_temp last the temporary schema is searched first for tables and views."""
     for entry in config or []:
         if entry.startswith("search_path="):
-            parts = [p.strip().strip('"').lower() for p in entry[len("search_path="):].split(",") if p.strip()]
-            return bool(parts) and parts[-1] == "pg_temp" and "$user" not in parts and "public" not in parts
+            parts = [p.strip().removeprefix('"').removesuffix('"') for p in entry[len("search_path="):].split(",")]
+            return parts == PINNED_SEARCH_PATH
     return False
 
 
@@ -453,6 +526,10 @@ class Catalog:
     oids: dict[str, int]
     scopes: set[str]  # registered scopes
     notes_per_scope: dict[str, int] | None  # when the admin role may read mg.notes
+    # Which database of which cluster the catalog was read from: its name and the moment its server started.
+    # With `ns`, the oid of schema mg, it is what a probe session must answer too.
+    database: str = ""
+    started: Any = None
 
 
 def check_catalog(cur: Any, expected: Expected, report: Report) -> Catalog | None:
@@ -489,8 +566,10 @@ def check_catalog(cur: Any, expected: Expected, report: Report) -> Catalog | Non
                           "WHERE p.pronamespace = %s AND p.prosecdef", (ns,))
     loose = [name for name, config in definers if not _search_path_fixed(config)]
     report.add(not loose, "catalog",
-               f"all {len(definers)} SECURITY DEFINER function(s) in mg pin search_path (pg_temp last, no public)",
-               f"SECURITY DEFINER function(s) without a fixed search_path: {_names(loose)}")
+               f"all {len(definers)} SECURITY DEFINER function(s) in mg have search_path set to exactly "
+               f"{', '.join(PINNED_SEARCH_PATH)}",
+               f"SECURITY DEFINER function(s) whose search_path is not exactly {', '.join(PINNED_SEARCH_PATH)}: "
+               f"{_names(loose)}")
 
     groups = {name: a for name, a in roles.items() if name.startswith("mg_")}
     missing_groups = [g for g in CORE_GROUPS if g not in groups]
@@ -507,47 +586,91 @@ def check_catalog(cur: Any, expected: Expected, report: Report) -> Catalog | Non
     configured = sorted(expected.roles)
     absent = [r for r in configured if r not in roles]
     no_login = [r for r in configured if r in roles and not roles[r]["login"]]
-    too_strong = [f"{r} ({', '.join(label for key, label in PRIVILEGED_ATTRIBUTES if roles[r][key])})"
-                  for r in configured if r in roles and any(roles[r][key] for key, _ in PRIVILEGED_ATTRIBUTES)]
     report.add(not absent and not no_login, "catalog",
                f"all {len(configured)} configured login role(s) exist and can log in",
                (f"configured role(s) missing: {_names(absent)}" if absent else "")
                + ("; " if absent and no_login else "")
                + (f"configured role(s) without LOGIN: {_names(no_login)}" if no_login else ""))
+
+    # What a configured role is, and what it reaches. A superuser is a member of every role: it is reported once,
+    # as a superuser, and left out of the rest, which would only list the whole cluster under its name.
+    present = [r for r in configured if r in roles and not roles[r]["superuser"]]
+    too_strong = [f"{r} ({', '.join(label for key, label in PRIVILEGED_ATTRIBUTES if roles[r][key])})"
+                  for r in configured if r in roles and any(roles[r][key] for key, _ in PRIVILEGED_ATTRIBUTES)]
+    predefined: list[str] = []
+    replica: list[str] = []
+    admin_option: list[str] = []
+    for (name, reached, is_self, superuser, bypassrls, createrole, createdb, replication, may_set,
+         admin_of) in _rows(cur, REACHED, {"roles": [oids[r] for r in present]}):
+        through = "" if is_self else f" through {reached}"
+        attributes = {"superuser": superuser, "bypassrls": bypassrls, "createrole": createrole,
+                      "createdb": createdb, "replication": replication}
+        if not is_self and any(attributes.values()):
+            too_strong.append(f"{name} ({', '.join(label for key, label in PRIVILEGED_ATTRIBUTES if attributes[key])}"
+                              f"{through})")
+        if not is_self and reached.startswith("pg_"):
+            predefined.append(f"{name} ({reached})")
+        if may_set is not False:
+            replica.append(f"{name}{f' (through {reached})' if not is_self else ''}")
+        if admin_of:
+            admin_option.append(f"{name} (in {_names(admin_of, 4)}{through})")
     report.add(not too_strong, "catalog",
-               "no configured login role is SUPERUSER or has BYPASSRLS, CREATEROLE, CREATEDB or REPLICATION",
+               "no configured login role is SUPERUSER or has BYPASSRLS, CREATEROLE, CREATEDB or REPLICATION, itself "
+               "or through a role it is a member of",
                f"configured role(s) with SUPERUSER, BYPASSRLS, CREATEROLE, CREATEDB or REPLICATION: "
                f"{_names(too_strong)}")
-    present = [r for r in configured if r in roles and not roles[r]["superuser"]]
-    replica = [r for r in present
-               if _rows(cur, "SELECT has_parameter_privilege(%s::oid, 'session_replication_role', 'SET')",
-                        (oids[r],))[0][0]]
+    report.add(not predefined, "catalog", "no configured login role is a member of a predefined role (pg_*)",
+               f"configured role(s) that are members of a predefined role (pg_*): {_names(predefined)}")
     report.add(not replica, "catalog",
-               "no configured login role may set session_replication_role (which would switch triggers off)",
+               "no configured login role may set session_replication_role (which would switch triggers off), "
+               "itself or through a role it is a member of",
                f"configured role(s) that may set session_replication_role: {_names(replica)}")
+    report.add(not admin_option, "catalog",
+               "no configured login role holds a membership WITH ADMIN OPTION, itself or through a role it is a "
+               "member of",
+               f"configured role(s) that hold a membership WITH ADMIN OPTION (they can make other roles members): "
+               f"{_names(admin_option)}")
 
+    by_oid = {attrs["oid"]: name for name, attrs in roles.items()}
+    stored = []
+    for setrole, this_database in _rows(cur, STORED_SETTINGS):
+        where = " in this database" if this_database else ""
+        if setrole == 0:
+            stored.append("this database" if this_database else "all roles")
+        elif by_oid.get(setrole) in expected.roles:
+            stored.append(f"{by_oid[setrole]}{where}")
+    report.add(not stored, "catalog",
+               "no value of session_replication_role is stored for a configured role, for this database or for all "
+               "roles",
+               "a value of session_replication_role is stored (ALTER ROLE ... SET, ALTER DATABASE ... SET), and "
+               f"sessions get it at login, for: {_names(stored)}")
+
+    # Tables, views and sequences, and the functions. Not the indexes: an index belongs to the owner of its table
+    # and cannot be given to another role, so it would only say the same thing twice.
     owners = _rows(cur, """
-        SELECT 'schema mg', n.nspowner FROM pg_namespace n WHERE n.oid = %(ns)s
-        UNION ALL SELECT c.oid::regclass::text, c.relowner FROM pg_class c WHERE c.relnamespace = %(ns)s
+        SELECT c.oid::regclass::text, c.relowner FROM pg_class c
+         WHERE c.relnamespace = %(ns)s AND c.relkind NOT IN ('i', 'I')
         UNION ALL SELECT p.oid::regprocedure::text, p.proowner FROM pg_proc p WHERE p.pronamespace = %(ns)s
     """, {"ns": ns})
-    by_oid = {attrs["oid"]: name for name, attrs in roles.items()}
-    bad_owner = sorted({f"{obj} (owned by {by_oid.get(o, '?')})" for obj, o in owners
-                        if by_oid.get(o) in expected.roles or str(by_oid.get(o, "")).startswith("mg_")})
+    bad_owner = sorted({f"{obj} (owned by {by_oid.get(o, '?')})" for obj, o in owners if by_oid.get(o) != owner})
     owner_members = [r for r in present
                      if _rows(cur, "SELECT pg_has_role(%s::oid, %s::oid, 'MEMBER')", (oids[r], oids[owner]))[0][0]]
-    report.add(not bad_owner and not owner_members, "catalog",
-               "no configured role or mg_* group owns objects in mg or is a member of their owner",
-               (f"object(s) owned by a configured or mg_* role: {_names(bad_owner, 4)}" if bad_owner else "")
-               + ("; " if bad_owner and owner_members else "")
-               + (f"configured role(s) that are members of the owner: {_names(owner_members)}"
-                  if owner_members else ""))
+    owner_configured = owner in expected.roles or owner.startswith("mg_")
+    report.add(not bad_owner and not owner_members and not owner_configured, "catalog",
+               f"all {len(owners)} relation(s) and function(s) of mg belong to the owner of the schema, which is "
+               "no configured role and no mg_* group, and no configured role is a member of it",
+               "; ".join(part for part in (
+                   f"object(s) of mg that do not belong to the owner of the schema: {_names(bad_owner, 4)}"
+                   if bad_owner else "",
+                   f"schema mg is owned by a configured or mg_* role: {owner}" if owner_configured else "",
+                   f"configured role(s) that are members of the owner: {_names(owner_members)}"
+                   if owner_members else "") if part))
 
     triggers = {
-        (rel, name): (tgtype, enabled, fn, qual)
-        for rel, name, tgtype, enabled, fn, qual in _rows(cur, """
+        (rel, name): (tgtype, enabled, fn, qual, columns)
+        for rel, name, tgtype, enabled, fn, qual, columns in _rows(cur, """
             SELECT c.relname, t.tgname, t.tgtype::integer, t.tgenabled::text, t.tgfoid::regproc::text,
-                   t.tgqual IS NOT NULL
+                   t.tgqual IS NOT NULL, t.tgattr::text <> ''
               FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
              WHERE c.relnamespace = %s AND NOT t.tgisinternal
         """, (ns,))
@@ -559,14 +682,19 @@ def check_catalog(cur: Any, expected: Expected, report: Report) -> Catalog | Non
         if found is None:
             problems.append(f"{label} missing")
             continue
-        tgtype, enabled, actual_fn, has_qual = found
+        tgtype, enabled, actual_fn, has_qual, has_columns = found
         if enabled not in ("O", "A"):
             problems.append(f"{label} disabled")
-        if _trigger_shape(tgtype) != (timing, level, events) or actual_fn != fn or has_qual:
+        # A column list (UPDATE OF ...) is a condition too: the trigger no longer fires for the other columns.
+        if _trigger_shape(tgtype) != (timing, level, events) or actual_fn != fn or has_qual or has_columns:
             problems.append(f"{label} changed")
+    # A trigger the schema files do not create. Whatever it does, it runs inside the statements of the schema,
+    # with the privileges of whoever makes the change: a BEFORE trigger can rewrite the row or drop it.
+    for rel, name in sorted(set(triggers) - set(EXPECTED_TRIGGERS)):
+        problems.append(f"{name} on mg.{rel} is not a trigger of the schema")
     report.add(not problems, "catalog",
-               f"all {len(EXPECTED_TRIGGERS)} triggers for immutable proposals, append-only history and the "
-               "outcome rules are present, unchanged and enabled",
+               f"the {len(EXPECTED_TRIGGERS)} triggers for immutable proposals, append-only history and the "
+               "outcome rules are present, unchanged and enabled, and there is no other trigger in mg",
                f"{len(problems)} trigger problem(s): {_names(problems, 6)}")
 
     rules = [f"{name} on {rel} (ON {_RULE_EVENTS.get(event, event)})"
@@ -575,28 +703,49 @@ def check_catalog(cur: Any, expected: Expected, report: Report) -> Catalog | Non
                f"no rewrite rule on a relation of mg, apart from the _RETURN rule of its {len(views)} view(s)",
                f"{len(rules)} rewrite rule(s) in mg, which can replace or drop a statement: {_names(rules, 6)}")
 
+    secured = [f"{rel} ({'enabled and forced' if enabled and forced else 'forced' if forced else 'enabled'})"
+               for rel, enabled, forced in _rows(cur, """
+                   SELECT c.oid::regclass::text, c.relrowsecurity, c.relforcerowsecurity FROM pg_class c
+                    WHERE c.relnamespace = %s AND c.relkind IN ('r', 'p')
+                      AND (c.relrowsecurity OR c.relforcerowsecurity)
+               """, (ns,))]
+    report.add(not secured, "catalog",
+               "no table of mg has row level security enabled or forced (the schema uses none: a policy would decide "
+               "which rows the functions of the schema see)",
+               f"table(s) of mg with row level security, which the schema does not use: {_names(secured)}")
+
     scope_rows = None
+    unread = []
     try:
         scope_rows = [r[0] for r in _rows(cur, "SELECT name FROM mg.scopes")]
     except psycopg2.Error:
-        pass
+        unread.append("mg.scopes (the scopes checked are the mg_scope_* roles of the cluster, which may belong to "
+                      "other databases, instead of the scopes registered here)")
     scopes = set(scope_rows) if scope_rows is not None else {
         name[len(SCOPE_PREFIX):] for name in roles if name.startswith(SCOPE_PREFIX)}
     notes_per_scope = None
     try:
         notes_per_scope = dict(_rows(cur, "SELECT scope, count(*) FROM mg.notes GROUP BY scope"))
     except psycopg2.Error:
-        pass
-    return Catalog(ns, owner, roles, oids, scopes, notes_per_scope)
+        unread.append("mg.notes (the probes cannot say how many notes the scopes they test hold: a scope that "
+                      "holds none proves nothing)")
+    report.add(not unread, "catalog",
+               f"the {len(scopes)} registered scope(s) and the number of notes in each were read from the database",
+               "MG_VERIFY_ADMIN_DSN cannot read " + "; nor ".join(unread), warn=True)
+    database, started = _rows(cur, "SELECT current_database()::text, pg_postmaster_start_time()")[0]
+    return Catalog(ns, owner, roles, oids, scopes, notes_per_scope, database, started)
 
 
 def check_privileges(cur: Any, catalog: Catalog, report: Report) -> None:
     by_oid = {oid: name for name, oid in catalog.oids.items()}
     held: dict[str, set[str]] = {}
+    passed_on: list[str] = []
     for grantee, text, grantable in _rows(cur, GRANTS, {"ns": catalog.ns}):
         name = by_oid.get(grantee)
         if name is not None and name.startswith("mg_"):
             held.setdefault(name, set()).add(text + (" with grant option" if grantable else ""))
+        if grantable and name != catalog.owner:
+            passed_on.append(f"{name or '?'}: {text}")
     for group, expected in EXPECTED_PRIVILEGES.items():
         actual = held.get(group, set())
         extra, missing = actual - expected, expected - actual
@@ -611,6 +760,12 @@ def check_privileges(cur: Any, catalog: Catalog, report: Report) -> None:
                f"the {len(scope_roles)} mg_scope_* role(s) and any other mg_* role hold no privileges in mg",
                "role(s) with privileges they should not have: "
                + _names(f"{g} ({len(p)})" for g, p in others.items()))
+    # Whoever holds a privilege WITH GRANT OPTION hands it to any role, without the owner and without a trace in
+    # the matrix of the groups. The owner needs no such entry: it grants as the owner.
+    report.add(not passed_on, "privileges",
+               "nobody but the owner of the schema holds a privilege in mg WITH GRANT OPTION",
+               f"{len(passed_on)} privilege(s) in mg held WITH GRANT OPTION by a role that is not the owner of the "
+               f"schema: {_names(passed_on, 4)}")
     nested = _rows(cur, r"""
         SELECT m.rolname || ' in ' || g.rolname
           FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid
@@ -794,6 +949,58 @@ def check_memberships(cur: Any, expected: Expected, catalog: Catalog, report: Re
                f"{_names(strangers)}", warn=True)
 
 
+# The auto_approve rules against the listed prefixes, both folded by the database with the expression of
+# mg.category and of the index policy_rules_folded_key: how many rules, how many of them no listed prefix names,
+# how many listed prefixes name no rule.
+POLICY_COMPARE = """
+    WITH rules AS (SELECT lower(normalize(path_prefix, NFC)) AS k
+                     FROM mg.policy_rules WHERE category = 'auto_approve'),
+         listed AS (SELECT DISTINCT lower(normalize(a.p, NFC)) AS k FROM unnest(%s::text[]) AS a(p))
+    SELECT (SELECT count(*) FROM rules),
+           (SELECT count(*) FROM rules r WHERE NOT EXISTS (SELECT 1 FROM listed l WHERE l.k = r.k)),
+           (SELECT count(*) FROM listed l WHERE NOT EXISTS (SELECT 1 FROM rules r WHERE r.k = l.k))
+"""
+
+
+def check_policy(cur: Any, expected: Expected, report: Report) -> None:
+    """What the owner let the policy approve without a person, against what the expected file says it should.
+
+    An auto_approve rule is one INSERT into mg.policy_rules, by the owner or by whoever got hold of the owner's
+    login, and from then on text that nobody read lands in the vault under that prefix. The matrix of privileges
+    does not see it: nothing was granted. So the file names the prefixes that are meant, and a rule that is not
+    among them fails. Prefixes are compared as mg.category compares them, in NFC and then lower case, and by the
+    database itself: its lower() follows its locale (under C only ASCII letters fold), and a rule it keeps apart
+    from a listed prefix covers other paths than the listed one. The lines carry counts, never a prefix: a prefix
+    is a path of the vault."""
+    try:
+        (total, unlisted, unused), = _rows(cur, POLICY_COMPARE, (list(expected.auto_approve),))
+    except psycopg2.Error:
+        report.add(False, "policy", "", "MG_VERIFY_ADMIN_DSN cannot read mg.policy_rules: the auto_approve rules "
+                   "were not compared with the expected file", warn=True)
+    else:
+        report.add(not unlisted, "policy",
+                   f"all {total} auto_approve rule(s) of mg.policy_rules are listed under auto_approve in "
+                   "the expected file",
+                   f"{unlisted} auto_approve rule(s) of mg.policy_rules are not listed under auto_approve in "
+                   "the expected file: proposals under them are approved without a person")
+        if unused:
+            report.add(False, "policy", "",
+                       f"{unused} prefix(es) listed under auto_approve in the expected file have no "
+                       "auto_approve rule in mg.policy_rules", warn=True)
+    try:
+        rows = _rows(cur, "SELECT value FROM mg.settings WHERE key = 'claim_timeout_minutes'")
+    except psycopg2.Error:
+        report.add(False, "policy", "", "MG_VERIFY_ADMIN_DSN cannot read mg.settings: claim_timeout_minutes was "
+                   "not checked", warn=True)
+        return
+    # As mg.release_stale reads it: up to six digits, anything else is the default of 15 minutes.
+    value = rows[0][0] if rows else None
+    zero = isinstance(value, str) and re.fullmatch(r"[0-9]{1,6}", value) is not None and int(value) == 0
+    report.add(not zero, "policy", "claim_timeout_minutes is not 0",
+               "claim_timeout_minutes is 0: a claim can be released the moment it is taken, while the writer that "
+               "holds it is still writing", warn=True)
+
+
 # ---------------------------------------------------------------------------------------------- live probes
 
 
@@ -806,8 +1013,18 @@ def probe_consumer(spec: ConsumerSpec, dsn: str, catalog: Catalog, report: Repor
         return
     try:
         cur = conn.cursor()
-        who = _rows(cur, "SELECT session_user")[0][0]
-        report.add(who == spec.role, area, f"logs in as {spec.role}",
+        # First of all: is this the database the catalog checks read? A DSN that points at another database, or
+        # at another server, would be probed in full and pass, about a wall nobody looked at. Three answers must
+        # be the admin session's: the name of the database, the oid of schema mg in it, and the moment the
+        # server started (two servers do not start in the same microsecond).
+        who, database, ns, started = _rows(
+            cur, "SELECT session_user::text, current_database()::text, "
+                 "(SELECT n.oid FROM pg_namespace n WHERE n.nspname = 'mg'), pg_postmaster_start_time()")[0]
+        if (database, ns, started) != (catalog.database, catalog.ns, catalog.started):
+            report.add(False, area, "", f"{spec.dsn_variable} connects to another database or another server than "
+                       "MG_VERIFY_ADMIN_DSN: probes skipped")
+            return
+        report.add(who == spec.role, area, f"logs in as {spec.role}, in the database of MG_VERIFY_ADMIN_DSN",
                    f"{spec.dsn_variable} logs in as another role, not {spec.role}: probes skipped")
         if who != spec.role:
             return
@@ -922,7 +1139,8 @@ def verify(admin_dsn: str, expected: Expected, dsns: Mapping[str, str], *, stric
             return report
         for name, fn in (("privileges", lambda: check_privileges(cur, catalog, report)),
                          ("privileges", lambda: check_effective_privileges(cur, expected, catalog, report)),
-                         ("memberships", lambda: check_memberships(cur, expected, catalog, report))):
+                         ("memberships", lambda: check_memberships(cur, expected, catalog, report)),
+                         ("policy", lambda: check_policy(cur, expected, report))):
             try:
                 fn()
             except psycopg2.Error as exc:
@@ -932,9 +1150,11 @@ def verify(admin_dsn: str, expected: Expected, dsns: Mapping[str, str], *, stric
     for spec in expected.consumers:
         if spec.name in dsns:
             probe_consumer(spec, dsns[spec.name], catalog, report)
-    if not dsns:
-        report.checks.append(Check(WARN if not strict else FAIL, "probes",
-                                   "no MG_CONSUMER_<NAME>_DSN given: live probes skipped"))
+        else:
+            # One line per consumer, not one for the run: a file with ten consumers and one DSN used to look
+            # probed. What the catalog checks say about this consumer still holds; nothing was tried as it.
+            report.add(False, f"probes {spec.name}", "",
+                       f"{spec.dsn_variable} is not set: no live probe was run as this consumer", warn=True)
     return report
 
 
@@ -946,7 +1166,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None,
         "MG_VERIFY_ADMIN_DSN, MG_VERIFY_EXPECTED and optional MG_CONSUMER_<NAME>_DSN).",
     )
     parser.add_argument("--strict", action="store_true",
-                        help="treat warnings (extra roles of the service roles, unnamed login roles) as failures")
+                        help="treat warnings (extra roles of the service roles, unnamed login roles, a consumer "
+                             "without a DSN, tables the admin role cannot read) as failures")
     args = parser.parse_args(argv)
     env = os.environ if env is None else env
     try:

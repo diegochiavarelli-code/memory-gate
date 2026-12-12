@@ -282,10 +282,12 @@ async def _send_json(send: Callable[[dict], Awaitable[None]], status: int, body:
 
 
 class BearerAuth:
-    """ASGI middleware. GET /health is open and says only that the server runs. Everything else needs a bearer
-    token of a configured consumer; a missing or wrong token gets the same 401, which never says which consumers
-    exist. Tokens are compared as SHA-256 digests with hmac.compare_digest against every configured token, so
-    neither the position of the matching consumer nor the token length shows in the timing."""
+    """ASGI middleware. GET /health is open: it says that the server runs and which version of Memory Gate it is
+    (`{"status": "ok", "version": "..."}`), to anybody who can reach the port, and nothing about the database or
+    the consumers. Everything else needs a bearer token of a configured consumer; a missing or wrong token gets
+    the same 401, which never says which consumers exist. Tokens are compared as SHA-256 digests with
+    hmac.compare_digest against every configured token, so neither the position of the matching consumer nor the
+    token length shows in the timing."""
 
     def __init__(self, app: Any, tokens: dict[str, str]) -> None:
         # Configuration already refuses short tokens. Checked here again because an empty token would match an

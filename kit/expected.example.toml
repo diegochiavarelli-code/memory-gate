@@ -6,6 +6,11 @@
 # --strict also fails on a login role that holds an mg_* role and is not named here: a consumer that exists in the
 # database but not in the written policy.
 
+# The prefixes the policy may approve without a person: every auto_approve rule of policy_rules.example.sql, and
+# no other. A rule in the database that is not listed here fails the verifier. This key stays above the first
+# [table].
+auto_approve = ["Journal/assistant-log/"]
+
 [roles]
 sync = "vault_sync"
 approver = "vault_approver"

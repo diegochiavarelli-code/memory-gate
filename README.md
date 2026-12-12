@@ -140,7 +140,7 @@ docker compose -f demo/docker-compose.yml --env-file demo/.env --profile tools d
 rm -rf demo/.env demo/backups
 ```
 
-The verifier ends with `verify: 47 passed, 0 failed, 0 warning(s)`. The full walk-through, with the review tool by
+The verifier ends with `verify: 55 passed, 0 failed, 0 warning(s)`. The full walk-through, with the review tool by
 hand, a deliberately broken grant, the backup and the linter, is in [docs/demo.md](docs/demo.md). The demo is for
 one machine, not for production: plain HTTP on localhost, and the schema applied by a superuser.
 
@@ -158,9 +158,9 @@ Each line is an invariant, the mechanism that holds it, and the row of the test 
 | One writer, append-only, inside the vault folder | A claim is compare-and-swap. The writer appends a marked block, never follows symbolic links, and refuses any text that contains or imitates its own marker | [T6](docs/threat-tests.md#t6), [T7](docs/threat-tests.md#t7), [T8](docs/threat-tests.md#t8), [T17](docs/threat-tests.md#t17) |
 | The record is append-only | Triggers refuse changes to proposals and to the history, for the schema owner too. Every change adds a history row | [T18](docs/threat-tests.md#t18) |
 | Note text, tokens and DSNs stay out of logs and error messages | One metadata line per call. Database errors are reduced to a class and a code. Client messages are fixed texts | [T10](docs/threat-tests.md#t10) |
-| The wall can be checked from outside | `memory-gate-verify` checks roles, memberships, the effective privileges of every role, triggers and rules against an expected file, and probes as each consumer. It does not compare the text of functions and views with the shipped schema (V5) | [T11](docs/threat-tests.md#t11), [T12](docs/threat-tests.md#t12) |
+| The wall can be checked from outside | `memory-gate-verify` checks roles, memberships, the effective privileges of every role, ownership, stored settings, triggers, rules and the `auto_approve` policy against an expected file, and probes as each consumer, on the same database. It does not compare the text of functions and views with the shipped schema (V5) | [T11](docs/threat-tests.md#t11), [T12](docs/threat-tests.md#t12) |
 
-**Not covered.** The full list, 73 items by category, is in [docs/threat-model.md](docs/threat-model.md). The ones
+**Not covered.** The full list, 75 items by category, is in [docs/threat-model.md](docs/threat-model.md). The ones
 to know before you rely on this:
 
 - The operating system user that runs the tools, the schema owner and any database superuser are outside the
@@ -173,8 +173,10 @@ to know before you rely on this:
 - The server speaks plain HTTP and has no rate limit: it needs a reverse proxy in front.
 - A person who approves without reading approves anything. Persuasive but visible text is not detected.
 - Paths the owner marks `auto_approve` are written without a person when the proposer reads nothing but
-  `public` and the target is not a note known to be reserved. The outcome of an approved proposal lets its author
-  probe notes it cannot read.
+  `public` and the folder of the target holds no note known to be reserved (asked again when the writer takes
+  the item). A folder reserved only in the sync's rules, or notes not copied yet, are not seen. The outcome of an
+  approved proposal lets its author probe notes it cannot read.
+- Nothing ties a database to its vault: a writer or a sync pointed at the wrong folder works on it.
 - A client that holds a database credential (stdio mode, or a stolen DSN) can tell a hidden note from a missing
   one with `EXPLAIN ANALYZE`. The read tools of the server cannot.
 - Letter case in paths is compared by three rules (database, sync, file system): name the folders of policy

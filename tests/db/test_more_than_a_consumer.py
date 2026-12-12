@@ -4,7 +4,8 @@ The server asks it of its own login on every connection (memory_gate.db._VET, ru
 asks it of a proposer when an outcome is born (mg.public_only in schema/003_outcomes.sql, run as the owner). The two
 texts cannot share code, so every case below is put to both, and to the server itself: a case that one text refuses
 and the other lets through fails here. mg.public_only asks one thing more, the reserved scopes, which is not part
-of this rule: a consumer that reads `finance` is an ordinary consumer to the server.
+of this rule: a consumer that reads `finance` is an ordinary consumer to the server. And the server asks one thing
+more, which is about its session and not about the role: whether session_replication_role is `origin` there.
 
 In the statements of a case, {r} is the login role of the consumer, {g} a NOLOGIN role used as a group, and {admin}
 the role the tests administer the cluster with.
@@ -22,6 +23,7 @@ from memory_gate.db import _VET
 from test_server_tools import MISCONFIGURED, Gate
 
 BEYOND = "privileges on schema mg beyond a consumer's"
+ADMIN_OPTION = "holds a membership with admin option"
 DECIDE = "mg.decide(bigint, text, integer)"
 
 # (reason in the server's log, statements that make the role more than a consumer, statements that undo what the
@@ -54,7 +56,17 @@ CASES = [
     # 4. The owner of the schema.
     ("owner of schema mg", ["ALTER SCHEMA mg OWNER TO {g}", "GRANT {g} TO {r} WITH INHERIT FALSE"],
      ["ALTER SCHEMA mg OWNER TO {admin}"]),
-    # 5. A privilege in schema mg that the two groups of a consumer were not given.
+    # 5. A membership WITH ADMIN OPTION, in whatever role: its holder decides who is a member of that role. On a
+    # scope's marker role that is who reads the scope, on mg_reader who is a consumer at all. The probe is already
+    # a member of the first two: the grant only adds the option.
+    (ADMIN_OPTION, ["GRANT mg_scope_public TO {r} WITH ADMIN OPTION"], []),
+    (ADMIN_OPTION, ["GRANT mg_reader TO {r} WITH ADMIN OPTION"], []),
+    (ADMIN_OPTION, ["GRANT mg_proposer TO {r} WITH ADMIN TRUE, INHERIT TRUE"], []),
+    (ADMIN_OPTION, ["GRANT {g} TO {r} WITH ADMIN OPTION"], []),
+    (ADMIN_OPTION, ["GRANT {g} TO {r} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE"], []),
+    # Held by a role the consumer is only a member of, in a role the consumer is not otherwise near.
+    (ADMIN_OPTION, ["GRANT {admin_of} TO {g} WITH ADMIN OPTION", "GRANT {g} TO {r} WITH INHERIT FALSE"], []),
+    # 6. A privilege in schema mg that the two groups of a consumer were not given.
     (BEYOND, ["GRANT SELECT ON mg.notes TO {r}"], []),
     (BEYOND, ["GRANT SELECT (path) ON mg.notes TO {r}"], []),
     (BEYOND, ["GRANT SELECT ON mg.approval_queue TO {r}"], []),
@@ -82,7 +94,7 @@ CASES = [
     (BEYOND, ["GRANT CREATE ON SCHEMA mg TO {g}", "GRANT {g} TO {r} WITH INHERIT FALSE"], []),
     (BEYOND, ["ALTER TABLE mg.settings OWNER TO {g}", "GRANT {g} TO {r} WITH INHERIT FALSE"],
      ["ALTER TABLE mg.settings OWNER TO {admin}"]),
-    # 5, the yardstick. What a consumer may hold is a list written in the two texts, not what the catalog says the
+    # 6, the yardstick. What a consumer may hold is a list written in the two texts, not what the catalog says the
     # two groups were granted: a grant made to one of the groups by mistake widened the allowance of every
     # consumer together with the mistake, and nobody was refused.
     (BEYOND, ["GRANT SELECT ON mg.notes TO mg_reader"], ["REVOKE SELECT ON mg.notes FROM mg_reader"]),
@@ -93,13 +105,13 @@ CASES = [
     (BEYOND, [f"GRANT EXECUTE ON FUNCTION {DECIDE} TO mg_proposer"],
      [f"REVOKE EXECUTE ON FUNCTION {DECIDE} FROM mg_proposer"]),
     (BEYOND, ["GRANT CREATE ON SCHEMA mg TO mg_reader"], ["REVOKE CREATE ON SCHEMA mg FROM mg_reader"]),
-    # 5, the right to pass on what a consumer may hold.
+    # 6, the right to pass on what a consumer may hold.
     (BEYOND, ["GRANT EXECUTE ON FUNCTION mg.search(text, integer) TO {r} WITH GRANT OPTION"],
      ["REVOKE ALL ON FUNCTION mg.search(text, integer) FROM {r}"]),
     (BEYOND, ["GRANT SELECT ON mg.readable_notes TO {g} WITH GRANT OPTION", "GRANT {g} TO {r} WITH INHERIT FALSE"],
      ["REVOKE ALL ON mg.readable_notes FROM {g}"]),
     (BEYOND, ["GRANT USAGE ON SCHEMA mg TO {r} WITH GRANT OPTION"], ["REVOKE ALL ON SCHEMA mg FROM {r}"]),
-    # 5, ownership. The owner of a function replaces its body, and the two groups execute it.
+    # 6, ownership. The owner of a function replaces its body, and the two groups execute it.
     (BEYOND, ["ALTER FUNCTION mg.search_config() OWNER TO {g}", "GRANT {g} TO {r}"],
      ["ALTER FUNCTION mg.search_config() OWNER TO {admin}"]),
     (BEYOND, ["ALTER FUNCTION mg.search(text, integer) OWNER TO {r}"],
@@ -133,7 +145,8 @@ def probe(db, login):
     role = login("probe", "mg_reader", "mg_proposer", "mg_scope_public")
     group = login("group")
     admin = db.one("admin", "SELECT session_user")
-    names = {"r": sql.Identifier(role), "g": sql.Identifier(group), "admin": sql.Identifier(admin)}
+    names = {"r": sql.Identifier(role), "g": sql.Identifier(group), "admin": sql.Identifier(admin),
+             "admin_of": sql.Identifier(login("administered"))}
 
     def run(statements):
         for statement in statements:
@@ -158,6 +171,37 @@ def test_the_server_and_the_database_refuse_the_same_roles(db, probe, caplog, wh
         assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 0
     finally:
         run(undo)
+
+
+def test_the_server_refuses_a_session_in_which_triggers_do_not_fire(db, probe, caplog):
+    """The one question only the server asks. ALTER ROLE ... SET session_replication_role = replica, by a superuser,
+    gives every new session of the role the value without giving the role the privilege to set it: both texts
+    pass the role, and in such a session no trigger of the schema fires. A proposal made there met no forbidden
+    prefix and no daily cap, and got no outcome at all. The database cannot ask it from a trigger, which in that
+    session does not run; the server asks it of the session it has just opened."""
+    role, run, gate = probe
+    assert gate.call("probe", "recent")["notes"] == []
+    for value in ("replica", "local"):
+        run([f"ALTER ROLE {{r}} SET session_replication_role = {value}"])
+        try:
+            fresh = db._conns.pop("probe", None)  # the role's setting reaches new sessions only
+            if fresh is not None:
+                fresh.close()
+            assert db.one("probe", "SHOW session_replication_role") == value
+            assert not db.one("probe", "SELECT has_parameter_privilege('session_replication_role', 'SET')")
+            assert vet(db, "probe") == (True, "session_replication_role is not origin")
+            assert public_only(db, role) is True  # about the role, and the role may set nothing
+            with caplog.at_level(logging.ERROR, logger="memory_gate"):
+                assert gate.error("probe", "recent") == MISCONFIGURED
+                assert gate.error("probe", "propose", {"text": "x", "target_path": "Projects/plan.md"}) == MISCONFIGURED
+            assert "more than a consumer (session_replication_role is not origin)" in caplog.text
+            assert role not in caplog.text
+            assert db.one("admin", "SELECT count(*) FROM mg.proposals") == 0
+        finally:
+            run(["ALTER ROLE {r} RESET session_replication_role"])
+            db._conns.pop("probe").close()
+    assert vet(db, "probe") == (False, None)
+    assert gate.call("probe", "propose", {"text": "x", "target_path": "Projects/plan.md"})["decision"] == "pending"
 
 
 def test_maintain_counts_where_the_server_knows_it(db, probe):

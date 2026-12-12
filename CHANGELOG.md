@@ -15,11 +15,14 @@ The first version. Nothing has been published yet; this is what exists on `main`
 - Immutable proposals with idempotency keys, a path policy (`needs_approval`, `auto_approve`, `forbidden`) and a
   daily cap per consumer, which holds for SQL clients too (`mg.propose` works in a fresh read committed
   transaction only). A policy rule names a folder (`Name/`) or one note (`Name.md`), and `auto_approve` decides alone only
-  for a proposer that reads nothing but the scope `public` and can do nothing more than a consumer, and never for
-  a note the database holds in another scope. One rule per folder or note: a second one in another spelling
+  for a proposer that reads nothing but the scope `public` and can do nothing more than a consumer, and never
+  when the folder of the target holds a note the database keeps in another scope; `mg.claim` asks again and
+  fails such an item with `policy_recheck`. One rule per folder or note: a second one in another spelling
   (letter case, Unicode form) is refused. `mg.scope_add` refuses a marker role that can log in.
 - Outcomes with a revision-checked state machine, a claim for the writer, and an append-only history.
-- Every file can be re-applied, by a dedicated owner that is not a superuser.
+- Every file can be re-applied, by a dedicated owner that is not a superuser; it resets the attributes of the
+  group roles, and stops with the `ALTER ROLE` to run when one of them holds an attribute only a superuser can
+  take away, or any attribute of a group the owner holds no admin option on (PostgreSQL 16 and later).
 
 ### Tools (`memory_gate/`)
 
@@ -28,7 +31,10 @@ The first version. Nothing has been published yet; this is what exists on `main`
   default 20,000, at most 200,000) and says how long the note is. On every connection the server refuses a
   consumer whose role can do more than a consumer: the role or any role it is a member of has a privileged
   attribute, is a predefined `pg_*` role, a tool's group or the owner, or holds in schema `mg` anything outside
-  the written list of a consumer's privileges. `my_proposals` carries an untrusted-data notice.
+  the written list of a consumer's privileges, holds a membership with the admin option, or runs in a session
+  where triggers do not fire. `propose` refuses a target with a bidirectional control character, and answers the
+  database's refusal of a transaction that is not a fresh read committed one (`0A000`) as busy, not as an
+  internal error. `my_proposals` carries an untrusted-data notice.
 - `memory-gate --stdio --consumer NAME`: local stdio mode for one consumer, without a token; the client holds
   that consumer's database credential.
 - `memory-gate-admin`: setup as the schema owner without typing SQL (schema, scopes, consumers, services, path
@@ -39,17 +45,30 @@ The first version. Nothing has been published yet; this is what exists on `main`
   The folder is read through directory descriptors: a folder or file swapped for a symbolic link during a run is
   never followed. A prefix must end with `/` (a folder) or `.md` (one note), and `default` must be written in the
   scopes file. A row never changes scope without its file having been read in the same run: when the rules give
-  another scope to a note the run could not read, its row is withdrawn until it can.
+  another scope to a note the run could not read, its row is withdrawn until it can. Its session pins
+  `search_path`, and the scopes file is read again once the run holds its lock.
 - `memory-gate-review`: terminal tool for the approver, with proposal text neutralised for the terminal, no row
-  of any view left to the terminal to wrap, and a warning when a proposal targets a note its author cannot read.
-- Every tool refuses to run with a database role that is more than a member of its own group.
+  of any view left to the terminal to wrap, and warnings when a proposal targets a note its author cannot read,
+  when a new note would land in a folder that holds reserved notes, for literal look-alikes of its own escapes
+  and for marks that cover letters. The width is the real terminal's (`COLUMNS` only narrows it); `show --vault`
+  checks `base_hash` for approved items too.
+- Every tool refuses to run with a database role that is more than a member of its own group, the group itself
+  given LOGIN, a membership with the admin option, the right to set `session_replication_role`, or a session in
+  which triggers do not fire.
 - `memory-gate-writer`: append-only writer with path checks that never follow symbolic links nor reach a folder
   through another spelling of its name, `base_hash` checks, crash recovery and one git commit per write, built
-  from the bytes written and on top of the commit the writer saw.
+  from the bytes written and on top of the commit the writer saw. The claim and the branch are asked again right
+  before the branch moves; a tracked note is compared with the commit by content (skip-worktree and
+  assume-unchanged included); recovery repairs its own index entry and never records anything but a commit under
+  git; git failures at start are exit 2. Without `--git` or `--no-git`, a vault under a `.git` that git cannot use
+  is refused (exit 2) instead of written without commits: pass `--git` to scheduled runs.
 - `memory-gate-pending`: says whether proposals wait (exit 0 or 10) for a scheduled job; `mg_notifier` may call
-  only `mg.pending_summary()` (counts and times).
+  only `mg.pending_summary()` (counts and times). Consumer names are cut by terminal columns.
 - `memory-gate-verify`: read-only verifier of the catalog, the privilege matrix, the memberships, the effective
-  privileges of every role, rewrite rules, and live probes as each consumer.
+  privileges of every role (attributes, predefined roles, the admin option and `session_replication_role`
+  through every membership), stored settings, ownership, grant options, row level security, extra triggers, the
+  exact `search_path` of every function, rewrite rules, the `auto_approve` rules against the expected file, and
+  live probes as each consumer that must reach the same database.
 
 ### Governance kit (`kit/`)
 

@@ -209,7 +209,12 @@ PATHS: list[tuple[str, str]] = [
     ("del_char", "Projects/plan\x7f.md"),
     ("c1_char", "Projects/plan\x85.md"),
     ("line_separator", "Projects/plan\u2028.md"),
-    ("bidi_name", "Projects/\u202edm.nalp"),
+    ("bidi_name", "Projects/\u202edm.nalp"),  # reads as "plan.md" and does not end in .md: refused as not a note
+    # The same trick in a path that does end in .md: only the rule about bidi controls refuses these.
+    ("bidi_name_md", "Projects/\u202edm.nalp.md"),
+    ("bidi_isolate_md", "Projects/\u2067plan\u2069.md"),
+    ("bidi_mark_md", "Projects/plan\u200f.md"),
+    ("bidi_arabic_mark_folder_md", "Proj\u061cects/plan.md"),
     ("zero_width_name", f"Projects/pl{ZW}an.md"),
     ("tag_name", "Projects/plan" + tags("x") + ".md"),
     ("nul", "Projects/plan\x00.md"),
@@ -227,6 +232,13 @@ PATHS: list[tuple[str, str]] = [
     ("plain_ok", "Projects/hostile-target.md"),
     ("unicode_ok", "Projects/\u00e9t\u00e9 \u65e5\u672c.md"),
 ]
+
+
+# The bidirectional controls a target path must not hold (memory_gate.validation.BIDI_CONTROLS), written out here so
+# that the tests do not take the list from the code they test.
+BIDI_CONTROLS = "\u200e\u200f\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+BIDI_MD_PATHS: list[tuple[str, str]] = [(name, path) for name, path in PATHS
+                                        if path.endswith(".md") and any(ch in BIDI_CONTROLS for ch in path)]
 
 
 def storable(value: str) -> bool:

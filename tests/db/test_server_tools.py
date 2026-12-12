@@ -286,6 +286,33 @@ def test_sql_errors_do_not_leak_message_or_dsn(gate, caplog):
     assert "permission denied" not in logged
 
 
+def test_a_proposal_the_database_refuses_with_0a000_is_busy_and_not_an_internal_error(gate, monkeypatch, caplog):
+    """mg.propose answers 0A000 (feature_not_supported) to a call whose transaction waited more than a minute for
+    the lock of its consumer, and to one that is not read committed. The first takes a minute to produce; the
+    second gives the same SQLSTATE at once, so the session is made repeatable read here. The client is told to
+    retry, which is what there is to do; it used to read "internal error"."""
+    from memory_gate import db as access
+
+    monkeypatch.setattr(psycopg2.extensions, "ISOLATION_LEVEL_READ_COMMITTED",
+                        psycopg2.extensions.ISOLATION_LEVEL_REPEATABLE_READ)
+    caplog.set_level(logging.DEBUG)
+    arguments = {"text": "Add a row.", "target_path": "Projects/roadmap.md"}
+    assert gate.error("bob", "propose", arguments) == "server busy: too many requests in parallel, retry shortly"
+    assert "sqlstate=0A000 mapped=busy" in caplog.text and "read committed transaction" not in caplog.text
+    assert gate.db.one("admin", "SELECT count(*) FROM mg.proposals") == 0  # nothing was stored: sending again is safe
+    assert paths(gate.call("bob", "search", {"query": "tomato"})["results"])  # the reads do not mind the level
+    monkeypatch.undo()
+    stored = gate.call("bob", "propose", arguments)["id"]
+    assert gate.db.run("admin", "SELECT id FROM mg.proposals") == [(stored,)]
+
+    # Only for mg.propose. From any other statement the same SQLSTATE is PostgreSQL saying it cannot do something.
+    class NotSupported(psycopg2.Error):
+        pgcode = "0A000"
+
+    assert access._translate(NotSupported()).kind == "internal"
+    assert access._translate(NotSupported(), access._PROPOSE_BY_SQLSTATE).kind == "busy"
+
+
 def test_unreachable_database_is_a_clean_error(gate):
     env = {
         "MG_CONSUMER_ALICE_TOKEN": "t" * 40,

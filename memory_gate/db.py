@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
@@ -96,7 +96,10 @@ class InvalidInput(GateError):
 #      table, some read and write files of the server, which is where the tables and perhaps the vault are;
 #   3. is the group of a tool (mg_sync, mg_approver, mg_writer, mg_notifier): their logins are not consumers;
 #   4. owns schema mg;
-#   5. holds in schema mg anything that is not in the list below, which is written out here, in `allowed`:
+#   5. holds a membership WITH ADMIN OPTION, in whatever role (pg_auth_members.admin_option): it can make any role
+#      a member of that one. On a scope's marker role that is deciding who reads the scope, on mg_reader or
+#      mg_proposer who is a consumer: a consumer is a member, never the one who hands memberships out;
+#   6. holds in schema mg anything that is not in the list below, which is written out here, in `allowed`:
 #          SELECT   on the view readable_notes
 #          EXECUTE  on can_read(text), search(text, integer), search_config(),
 #                   propose(text, text, text, text, text), my_proposals(integer)
@@ -129,6 +132,12 @@ class InvalidInput(GateError):
 # error: it joins the privileges asked only where the server knows it. mg.public_only (schema/003_outcomes.sql)
 # asks the same of a proposer, in its own words: tests/db/test_more_than_a_consumer.py puts every case to both, so
 # that they cannot drift apart.
+# One question is asked here and not there, because it is about this session and not about the role: is
+# session_replication_role 'origin'? A consumer may not set it (that is "may set session_replication_role", asked
+# of the role by both texts), but ALTER ROLE ... SET or ALTER DATABASE ... SET by a superuser hands the value to
+# every new session of the role without giving it the privilege, and with 'replica' no trigger of the schema
+# fires: no daily cap, no forbidden prefix, no outcome for the proposal. The database cannot ask it about a
+# proposer from inside its own triggers, which in such a session do not run.
 _VET = """
     WITH me AS (
         SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = session_user
@@ -199,6 +208,12 @@ _VET = """
         -- switches off every trigger of its session, the cap and the birth of outcomes included.
         SELECT EXISTS (SELECT 1 FROM x
                         WHERE pg_catalog.has_parameter_privilege(x.oid, 'session_replication_role', 'SET')) AS off
+    ), admin AS MATERIALIZED (
+        SELECT EXISTS (SELECT 1 FROM x JOIN pg_catalog.pg_auth_members a ON a.member = x.oid
+                        WHERE a.admin_option) AS held
+    ), here AS MATERIALIZED (
+        -- About this session, not about the role: the value a role or database setting gave it at login.
+        SELECT pg_catalog.current_setting('session_replication_role') <> 'origin' AS triggers_off
     ), found AS (
         SELECT CASE WHEN bool_or(x.rolsuper) THEN 'superuser'
                     WHEN bool_or(x.rolbypassrls) THEN 'bypassrls'
@@ -214,8 +229,10 @@ _VET = """
         SELECT coalesce(found.why,
                         CASE WHEN (SELECT count(*) FROM base) < 2 THEN 'mg_reader or mg_proposer is missing'
                              WHEN beyond.held THEN 'privileges on schema mg beyond a consumer''s'
-                             WHEN triggers.off THEN 'may set session_replication_role' END) AS why
-          FROM found, beyond, triggers
+                             WHEN triggers.off THEN 'may set session_replication_role'
+                             WHEN admin.held THEN 'holds a membership with admin option'
+                             WHEN here.triggers_off THEN 'session_replication_role is not origin' END) AS why
+          FROM found, beyond, triggers, admin, here
     )
     SELECT verdict.why IS NOT NULL AS privileged, verdict.why
       FROM me, verdict
@@ -247,9 +264,20 @@ _BY_SQLSTATE: dict[str, type[GateError]] = {
 }
 
 
-def _translate(exc: psycopg2.Error) -> GateError:
+# What mg.propose raises on top of the table above. 0A000 (feature_not_supported) is how the database refuses a
+# proposal made in a transaction that is not read committed, or that has been open for more than a minute: the
+# server names the level itself, so from here it is the second, a call that waited that long for the lock of its
+# own consumer behind other calls of the same consumer. Nothing is wrong with the proposal: it is to be sent again.
+# Only for mg.propose: anywhere else the same SQLSTATE is PostgreSQL saying that it cannot do something, which is
+# an internal error.
+_PROPOSE_BY_SQLSTATE: dict[str, type[GateError]] = {
+    psycopg2.errorcodes.FEATURE_NOT_SUPPORTED: Busy,
+}
+
+
+def _translate(exc: psycopg2.Error, also: Mapping[str, type[GateError]] | None = None) -> GateError:
     code = getattr(exc, "pgcode", None) or ""
-    cls = _BY_SQLSTATE.get(code)
+    cls = (also or {}).get(code) or _BY_SQLSTATE.get(code)
     if cls is None:
         cls = Unavailable if isinstance(exc, psycopg2.OperationalError) and not code else Internal
     # Only the SQLSTATE and the exception class reach the log: messages can quote values.
@@ -297,8 +325,9 @@ class Database:
         """Refuse a consumer whose DSN logs in as more than a consumer (the rule is above _VET). Postgres treats a
         superuser as a member of every role, so it would read every scope: the scoping would silently not apply.
         The same goes, one way or another, for the other attributes, for the predefined roles, for the owner of
-        schema mg, for the roles of the tools, whose logins are not consumers, and for any role that was granted
-        in schema mg something a consumer is not.
+        schema mg, for the roles of the tools, whose logins are not consumers, for a role that holds a membership
+        WITH ADMIN OPTION, and for any role that was granted in schema mg something a consumer is not. And for a
+        session in which session_replication_role is not 'origin', whoever set it: there no trigger fires.
 
         Checked on every connection, which is every call, before any query of the call: a role that an operator
         promotes while the server runs is refused at its next call, not at the next restart. The client learns
@@ -323,7 +352,10 @@ class Database:
             self._slots.release()
 
     @contextmanager
-    def _cursor(self, consumer: str, *, readonly: bool) -> Iterator[Any]:
+    def _cursor(self, consumer: str, *, readonly: bool,
+                also: Mapping[str, type[GateError]] | None = None) -> Iterator[Any]:
+        """`also`: SQLSTATEs that mean something more specific for the statements of this call than they do in
+        general (see _PROPOSE_BY_SQLSTATE). They do not apply to the connection itself."""
         entry = self._config.consumer(consumer)
         if entry is None:  # cannot happen behind the access middleware; fail closed anyway
             raise NotPermitted()
@@ -350,7 +382,7 @@ class Database:
                     conn.rollback()
                 except psycopg2.Error:
                     pass
-                raise _translate(exc) from None
+                raise _translate(exc, also) from None
             finally:
                 conn.close()
 
@@ -454,7 +486,7 @@ class Database:
     def propose(self, consumer: str, proposal: Proposal) -> dict[str, Any]:
         """Submit through mg.propose; the database records session_user as the consumer. One transaction, so a
         replayed idempotency key is recognisable: its created_at precedes this transaction's now()."""
-        with self._cursor(consumer, readonly=False) as cur:
+        with self._cursor(consumer, readonly=False, also=_PROPOSE_BY_SQLSTATE) as cur:
             cur.execute(
                 "SELECT mg.propose(%s, %s, %s, %s, %s) AS id",
                 (
