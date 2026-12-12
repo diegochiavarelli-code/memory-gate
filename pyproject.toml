@@ -1,6 +1,6 @@
 [project]
 name = "memory-gate"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "One authoritative vault. Many assistants. Scoped reads. Human-approved writes."
 readme = "README.md"
 license = "Apache-2.0"

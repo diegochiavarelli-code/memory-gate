@@ -2,9 +2,9 @@
 
 Notable changes, newest first. Version numbers follow the package version in `pyproject.toml`.
 
-## 0.1.0 — unreleased
+## 0.1.0 — 2026-12-12
 
-The first version. Nothing has been published yet; this is what exists on `main`.
+The first version, on PyPI as `memory-gate` and as images on the GitHub container registry.
 
 ### Database schema (`schema/`)
 

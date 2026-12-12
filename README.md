@@ -198,7 +198,7 @@ describes the neighbouring kinds of tools and compares one named project, fact b
 
 ## Status and maintenance
 
-- **Version 0.1, unreleased.** A reference implementation: small, meant to be read, run and adapted.
+- **Version 0.1.0.** A reference implementation: small, meant to be read, run and adapted.
 - **Maintained by one person, on a best-effort basis.** No roadmap promises and no guaranteed response time.
 - **Not audited by a third party.** The evidence is the test suite and the verifier.
 - **In scope:** fixes to the invariants above, to the tools and to the documentation.
@@ -212,7 +212,7 @@ describes the neighbouring kinds of tools and compares one named project, fact b
 Platforms. The package needs Python 3.12 or later, and the schema PostgreSQL 16 or later. The CI workflow
 (`.github/workflows/ci.yml`) runs the test suite on Linux (`ubuntu-latest`, Python 3.12) against PostgreSQL 16
 and 17; it is also run on macOS (arm64). The demo runs the tools in Linux containers (`python:3.12-slim`,
-`postgres:17-alpine`). Not on PyPI yet: install from a checkout, with
+`postgres:17-alpine`). Install with `pip install memory-gate` or `uv tool install memory-gate`, from a checkout, or with
 `uvx --from git+https://github.com/diegochiavarelli-code/memory-gate memory-gate-admin --help`, or build the
 image ([docs/operations.md](docs/operations.md#installing)). Windows is not supported: the writer relies on POSIX file descriptors and
 `flock`.

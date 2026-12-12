@@ -44,7 +44,7 @@ python3 demo/try.py
 
 `try.py` calls the server as both consumers. You should see:
 
-    Memory Gate 0.1.0.dev0 at http://127.0.0.1:8000: one vault, two assistants.
+    Memory Gate 0.1.0 at http://127.0.0.1:8000: one vault, two assistants.
       alice: scopes public + finance, may propose
       bob:   scope public only, may propose
 

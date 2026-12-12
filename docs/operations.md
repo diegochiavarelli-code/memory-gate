@@ -42,10 +42,10 @@ Python 3.12 or later. Each of these gives the seven commands: `memory-gate`, `me
 
 | From | How |
 |---|---|
-| the repository, without a checkout | `uvx --from git+https://github.com/diegochiavarelli-code/memory-gate memory-gate-admin --help` runs one command; `uv tool install git+https://github.com/diegochiavarelli-code/memory-gate` installs all six |
+| the repository, without a checkout | `uvx --from git+https://github.com/diegochiavarelli-code/memory-gate memory-gate-admin --help` runs one command; `uv tool install git+https://github.com/diegochiavarelli-code/memory-gate` installs all seven |
 | a checkout | `uv sync --no-dev`; the commands are then in `.venv/bin/` (the examples below assume that folder is on the `PATH`) |
-| Docker | `docker build -t memory-gate .` builds the server image from the lock file; `--target tools` adds git for the writer. Both hold every command: `docker run --rm -e MG_OWNER_DSN memory-gate memory-gate-admin schema status`. A tagged release pushes `ghcr.io/diegochiavarelli-code/memory-gate:<version>` and `:<version>-tools`; none has been tagged yet |
-| PyPI | `pip install memory-gate`, **once published on PyPI**: it is not there yet |
+| Docker | `docker build -t memory-gate .` builds the server image from the lock file; `--target tools` adds git for the writer. Both hold every command: `docker run --rm -e MG_OWNER_DSN memory-gate memory-gate-admin schema status`. A tagged release pushes `ghcr.io/diegochiavarelli-code/memory-gate:<version>` and `:<version>-tools` |
+| PyPI | `pip install memory-gate`, or `uv tool install memory-gate` |
 
 The schema files are inside the package, so `memory-gate-admin schema apply` needs no checkout.
 
