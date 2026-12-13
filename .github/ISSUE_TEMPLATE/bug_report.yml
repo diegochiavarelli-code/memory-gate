@@ -1,0 +1,80 @@
+name: Bug report
+description: Something does not work as the documentation says.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. A **security problem** (a way through the wall: reading outside a scope,
+        writing without an approval, acting as another consumer) does not go here: use private vulnerability
+        reporting, see [SECURITY.md](https://github.com/diegochiavarelli-code/memory-gate/blob/main/SECURITY.md).
+
+        Please do not paste real notes, tokens, connection strings or secrets. The demo vault is invented: a
+        reproduction against the demo is the easiest one to follow.
+  - type: input
+    id: version
+    attributes:
+      label: Memory Gate version
+      description: "`python -c \"import memory_gate; print(memory_gate.__version__)\"`, or the commit if you run from a checkout."
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Which part
+      options:
+        - memory-gate (MCP server)
+        - memory-gate-sync
+        - memory-gate-review
+        - memory-gate-writer
+        - memory-gate-verify
+        - memory-gate-admin
+        - memory-gate-pending
+        - database schema (schema/)
+        - governance kit (kit/)
+        - demo (demo/)
+        - documentation
+        - not sure
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: PostgreSQL version, operating system, how you installed it (pip, uv, Docker image, checkout), MCP client if relevant.
+      placeholder: "PostgreSQL 17.2, macOS 15 arm64, pip install, Claude Desktop"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Ideally against the demo, or as a failing test.
+      placeholder: |
+        1. demo/setup.sh and docker compose ... up -d --build
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The error or the relevant log lines, with tokens and connection strings removed.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send
+      options:
+        - label: This is not a security problem (those go through private vulnerability reporting).
+          required: true
+        - label: The report holds no real notes, tokens, connection strings or other secrets.
+          required: true

@@ -1,0 +1,22 @@
+name: Question
+description: How to set up or use Memory Gate, when the documentation does not answer it.
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The [FAQ](https://github.com/diegochiavarelli-code/memory-gate/blob/main/docs/faq.md) and
+        [operations guide](https://github.com/diegochiavarelli-code/memory-gate/blob/main/docs/operations.md)
+        may already answer it. Please do not paste real notes, tokens or connection strings.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What you are trying to do, what you tried, and where you got stuck.
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Your setup
+      description: Memory Gate version, PostgreSQL version, operating system, MCP client, if they matter.

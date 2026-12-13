@@ -13,7 +13,7 @@ have a date in mind.
 
 ## Supported version
 
-Only the `main` branch. There are no released versions yet, and no fixes are backported.
+The latest release and the `main` branch. Fixes go into the next release; none are backported.
 
 ## What to expect
 
