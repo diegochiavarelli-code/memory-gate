@@ -250,6 +250,14 @@ rm -rf demo/.env demo/backups
 too. After `demo/setup.sh --force` run `down -v` first: the Postgres admin password is set only when the database
 volume is created.
 
+## The recording in the README
+
+The GIF at the top of the README is these steps, recorded with [VHS](https://github.com/charmbracelet/vhs) from
+`demo/recording/demo.tape` on a fresh demo. `demo/recording/rec.sh` defines the short functions it types
+(`review`, `writer`, `sync`, `verify`, `sql`): each runs the compose service of the same name and keeps the line
+that matters. `demo/as_alice.py` fetches one note as alice and prints the blocks Memory Gate added to it. Build
+the tool images first (`--profile tools build`), or `run` may use images left from an older checkout.
+
 ## Not for production
 
 The demo is for one machine. The server speaks plain HTTP on localhost, the secrets sit in a local file, and the

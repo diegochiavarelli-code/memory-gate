@@ -2,6 +2,12 @@
 
 One authoritative vault. Many assistants. Scoped reads. Human-approved writes.
 
+![The demo: alice and bob read the same vault through their scopes, a person approves one proposal and rejects
+the other, the writer appends the approved block, and the verifier flags a grant made by hand.](docs/img/demo.gif)
+
+*The [demo](docs/demo.md) in 84 seconds; `review`, `writer`, `sync` and `verify` are short shell functions over the
+demo's compose services, in [demo/recording/](demo/recording/).*
+
 ## What it is
 
 Memory Gate puts a wall around a folder of Markdown notes that several AI assistants share. It is an MCP server

@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SKIPPED_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".hypothesis", ".ruff_cache",
                 "memory_gate.egg-info", "build", "dist"}
 SKIPPED_FILES = {"uv.lock"}
+# Images are bytes, not text: the README's demo recording is the only one.
+SKIPPED_SUFFIXES = (".pyc", ".gif", ".png")
 # Letters, marks and symbols that are drawn as nothing (the same list as memory_gate/terminal.py).
 BLANK = set("\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0\U00016fe4\U0001d159")
 
@@ -31,7 +33,7 @@ def repository_files():
     for dirpath, dirnames, filenames in os.walk(ROOT):
         dirnames[:] = [d for d in dirnames if d not in SKIPPED_DIRS]
         for name in filenames:
-            if name not in SKIPPED_FILES and not name.endswith(".pyc"):
+            if name not in SKIPPED_FILES and not name.endswith(SKIPPED_SUFFIXES):
                 yield Path(dirpath) / name
 
 
