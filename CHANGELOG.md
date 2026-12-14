@@ -2,6 +2,15 @@
 
 Notable changes, newest first. Version numbers follow the package version in `pyproject.toml`.
 
+## 0.1.1 — 2026-12-14
+
+No change to the package code or the schema.
+
+- Prepared for the MCP Registry as `io.github.diegochiavarelli-code/memory-gate`: the README carries the registry's
+  ownership line, and `server.json` describes the package in local stdio mode for a consumer named `assistant`.
+- The README opens with a recording of the demo; the tape that makes it is in `demo/recording/`.
+- Issue templates; `SECURITY.md` covers the latest release.
+
 ## 0.1.0 — 2026-12-12
 
 The first version, on PyPI as `memory-gate` and as images on the GitHub container registry.

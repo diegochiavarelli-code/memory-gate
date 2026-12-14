@@ -16,7 +16,7 @@ body:
     attributes:
       label: Memory Gate version
       description: "`python -c \"import memory_gate; print(memory_gate.__version__)\"`, or the commit if you run from a checkout."
-      placeholder: "0.1.0"
+      placeholder: "0.1.1"
     validations:
       required: true
   - type: dropdown

@@ -3,7 +3,7 @@
 One authoritative vault. Many assistants. Scoped reads. Human-approved writes.
 
 ![The demo: alice and bob read the same vault through their scopes, a person approves one proposal and rejects
-the other, the writer appends the approved block, and the verifier flags a grant made by hand.](docs/img/demo.gif)
+the other, the writer appends the approved block, and the verifier flags a grant made by hand.](https://raw.githubusercontent.com/diegochiavarelli-code/memory-gate/main/docs/img/demo.gif)
 
 *The [demo](docs/demo.md) in 84 seconds; `review`, `writer`, `sync` and `verify` are short shell functions over the
 demo's compose services, in [demo/recording/](demo/recording/).*
@@ -204,7 +204,7 @@ describes the neighbouring kinds of tools and compares one named project, fact b
 
 ## Status and maintenance
 
-- **Version 0.1.0.** A reference implementation: small, meant to be read, run and adapted.
+- **Version 0.1.1.** A reference implementation: small, meant to be read, run and adapted.
 - **Maintained by one person, on a best-effort basis.** No roadmap promises and no guaranteed response time.
 - **Not audited by a third party.** The evidence is the test suite and the verifier.
 - **In scope:** fixes to the invariants above, to the tools and to the documentation.
@@ -249,3 +249,6 @@ core ideas, not the code that runs there.
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+<!-- The MCP Registry reads this line to confirm that the PyPI package belongs to this server (server.json). -->
+<!-- mcp-name: io.github.diegochiavarelli-code/memory-gate -->

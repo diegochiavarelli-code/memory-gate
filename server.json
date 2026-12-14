@@ -1,0 +1,46 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.diegochiavarelli-code/memory-gate",
+  "title": "Memory Gate",
+  "description": "Shared Markdown vault for AI assistants: scoped reads, writes only as human-approved proposals.",
+  "repository": {
+    "url": "https://github.com/diegochiavarelli-code/memory-gate",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/diegochiavarelli-code/memory-gate#readme",
+  "version": "0.1.1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "memory-gate",
+      "version": "0.1.1",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "--stdio",
+          "description": "Serve one consumer over standard input and output."
+        },
+        {
+          "type": "named",
+          "name": "--consumer",
+          "value": "assistant",
+          "isRequired": true,
+          "description": "The consumer to serve. This configuration uses a consumer named assistant, created beforehand with memory-gate-admin."
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "MG_CONSUMER_ASSISTANT_DSN",
+          "description": "Postgres connection string of the assistant consumer's login role. The database must already hold the Memory Gate schema and the consumer: see docs/operations.md.",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
